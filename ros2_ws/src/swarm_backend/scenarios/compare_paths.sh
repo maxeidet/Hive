@@ -36,6 +36,14 @@
 #                                                 only climb (baseline_eval.sh --spawn-at-slots)
 #   scenarios/compare_paths.sh 1 --restart-each-run   Gazebo and every drone restarted before
 #                                                 each run: a fresh world per run (slower)
+#   scenarios/compare_paths.sh 3 --hostiles 4    the scaled scenario: scenarios/scaled.yaml,
+#                                                 twelve defenders on the whole circle and
+#                                                 waves of 4 hostile drones from random
+#                                                 bearings (1-6); the same paths, altitudes
+#                                                 and seeds, a wave per run. Saved in
+#                                                 data/scaled_compare/; the comparison adds
+#                                                 how many waves the base was defended in
+#   scenarios/compare_paths.sh 3 --hostiles 4 --stagger 5   hostile k sets off 5k s later
 # A crashed defender restarts Gazebo after its run instead of being respawned
 # (baseline_eval.sh); that and --restart-each-run need a session started with no drone 0.
 #
@@ -58,17 +66,36 @@ if [ "$RUNS" -lt 1 ]; then
   exit 1
 fi
 
-# --paths is this script's own: which of PATHS (below) to fly, by label.
+# --paths is this script's own: which of PATHS (below) to fly, by label. --hostiles and
+# --stagger pick the scaled scenario (passed on to baseline_eval in place of --sector).
 ONLY=""
+HOSTILES=""
+STAGGER=0
 rest=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --paths) ONLY="${2:-}"; shift 2 || shift ;;
     --paths=*) ONLY="${1#--paths=}"; shift ;;
+    --hostiles) HOSTILES="${2:-}"; shift 2 || shift ;;
+    --hostiles=*) HOSTILES="${1#--hostiles=}"; shift ;;
+    --stagger) STAGGER="${2:-}"; shift 2 || shift ;;
+    --stagger=*) STAGGER="${1#--stagger=}"; shift ;;
     *) rest+=("$1"); shift ;;
   esac
 done
 set -- "${rest[@]}"
+if [ -n "$HOSTILES" ] && ! [[ "$HOSTILES" =~ ^[1-6]$ ]]; then
+  echo "--hostiles must be 1-6 (scaled.yaml has six hostile drones)."
+  exit 1
+fi
+if ! [[ "$STAGGER" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  echo "--stagger must be seconds (0 or more)."
+  exit 1
+fi
+if [ "$STAGGER" != 0 ] && [ -z "$HOSTILES" ]; then
+  echo "--stagger needs --hostiles."
+  exit 1
+fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../../.." && pwd)"
@@ -82,8 +109,16 @@ for i in "${!args[@]}"; do
   esac
 done
 STAMP=$(date +%Y-%m-%d_%H%M%S)_$SETUP${ONLY:+_${ONLY//,/_}}
-OUT=/workspace/data/path_compare/$STAMP   # as the container sees the repo
-HOST_OUT=$REPO/data/path_compare/$STAMP
+FOLDER=path_compare
+# What each run flies: drone 4 in drone 2's sector, or a wave on the whole circle.
+SCENARIO=(--aspects 0 --sector 2)
+if [ -n "$HOSTILES" ]; then
+  FOLDER=scaled_compare
+  STAMP+=_${HOSTILES}hostiles$([ "$STAGGER" != 0 ] && echo "_stagger$STAGGER")
+  SCENARIO=(--hostiles "$HOSTILES" --stagger "$STAGGER")
+fi
+OUT=/workspace/data/$FOLDER/$STAMP   # as the container sees the repo
+HOST_OUT=$REPO/data/$FOLDER/$STAMP
 
 # label | baseline_eval arguments
 PATHS=(
@@ -118,8 +153,8 @@ for entry in "${PATHS[@]}"; do
   echo
   echo "=== $label: $RUNS runs per altitude ==============================================="
   # Settings first, the caller's after them (argparse keeps the last value given).
-  if ! "$HERE/baseline_eval.sh" intercept --aspects 0 --speeds 4 --seeds "0-$((RUNS - 1))" \
-      --altitude-offsets -10 0 10 --sector 2 \
+  if ! "$HERE/baseline_eval.sh" intercept --speeds 4 --seeds "0-$((RUNS - 1))" \
+      --altitude-offsets -10 0 10 "${SCENARIO[@]}" \
       "${path_args[@]}" --path-wavelength 60 --out "$OUT/$label" "$@"; then
     FAILED+=("$label")
   fi
@@ -133,7 +168,7 @@ mkdir -p "$HOST_OUT"
 
 echo
 echo "=== Comparison ======================================================================"
-SELECTED="${SELECTED[*]}" python3 - "$HOST_OUT" "$RUNS" "${FAILED[@]}" <<'EOF' | tee "$HOST_OUT/compare.txt"
+SELECTED="${SELECTED[*]}" HOSTILES="$HOSTILES" python3 - "$HOST_OUT" "$RUNS" "${FAILED[@]}" <<'EOF' | tee "$HOST_OUT/compare.txt"
 import json, os, statistics, sys
 from pathlib import Path
 
@@ -141,6 +176,7 @@ out, runs, failed = Path(sys.argv[1]), int(sys.argv[2]), set(sys.argv[3:])
 names = {'straight': 'straight', 'weave_5m': 'weave ±5 m', 'weave_15m': 'weave ±15 m',
          'zigzag_15m': 'zigzag ±15 m'}
 names = {k: v for k, v in names.items() if k in os.environ['SELECTED'].split()}  # --paths
+hostiles = int(os.environ.get('HOSTILES') or 0)  # the scaled scenario: a wave per run
 
 
 def median(values, unit=' m'):
@@ -148,15 +184,17 @@ def median(values, unit=' m'):
     return f'{statistics.median(values):.1f}{unit}' if values else '-'
 
 
+wave_head = f' {"Defended":>8}' if hostiles else ''
 print(f'{"Path":<14} {"Alt":>4} {"Hits":>6} {"Success":>8} {"Closest":>8} {"t_hit":>7} '
-      f'{"Seen":>6} {"Detect 3-D":>10} {"horiz.":>8}  outcomes')
-print('-' * 96)
+      f'{"Seen":>6} {"Detect 3-D":>10} {"horiz.":>8}{wave_head}  outcomes')
+print('-' * (96 + len(wave_head)))
 for label, name in names.items():
     path = out / label / 'intercept.jsonl'
     rows = [json.loads(line) for line in open(path) if line.strip()] if path.exists() else []
     if not rows:
         print(f'{name:<14} {"":>4} {"-":>6} {"-":>8} {"-":>8} {"-":>7} {"-":>6} {"-":>10} '
-              f'{"-":>8}  ' + ('failed' if label in failed else 'not flown'))
+              f'{"-":>8}' + (f' {"-":>8}' if hostiles else '') + '  '
+              + ('failed' if label in failed else 'not flown'))
         continue
     altitudes = sorted({r.get('hostile_altitude') for r in rows}, key=lambda a: a or 0)
     for altitude in altitudes:
@@ -170,13 +208,17 @@ for label, name in names.items():
         outcomes = {}
         for r in group:
             outcomes[r['outcome']] = outcomes.get(r['outcome'], 0) + 1
-        note = ' (stopped early)' if n < runs else ''
+        waves = {r['seed']: r.get('base_defended') for r in group}  # one per seed
+        defended = (f' {sum(bool(v) for v in waves.values()):>4}/{len(waves):<3}'
+                    if hostiles else '')
+        expected = runs * hostiles if hostiles else runs
+        note = ' (stopped early)' if n < expected else ''
         note += ' (failed)' if label in failed else ''
         alt = '-' if altitude is None else f'{altitude:.0f}'
         print(f'{name:<14} {alt:>4} {hits:>3}/{n:<2} {success:>4}/{n:<3} '
               f'{median([r["closest_miss"] for r in group]):>8} {t:>7} '
               f'{len(seen):>3}/{n:<2} {median([r["detect_distance"] for r in seen]):>10} '
-              f'{median([r["detect_horizontal"] for r in seen]):>8}  '
+              f'{median([r["detect_horizontal"] for r in seen]):>8}{defended}  '
               + ', '.join(f'{k} {v}' for k, v in outcomes.items()) + note)
         name = ''  # the path's name only on its first line
 print()
@@ -194,6 +236,10 @@ for label in names:
         setups |= {json.loads(line).get('setup') for line in open(path) if line.strip()}
 print('Setup: ' + ('; '.join(sorted(s for s in setups if s)) or '?'))
 flying = ', '.join(f'{a:.0f}' for a in defenders) or '?'
+if hostiles:
+    print(f'Scaled: twelve defenders on the whole circle, waves of {hostiles} hostile drones; every')
+    print('hostile is one run in the columns below but Defended. Defended: waves in which every')
+    print('hostile was hit more than 100 m from the base.')
 print(f'Alt: drone 4\'s altitude in m (the defenders fly at {flying} m). Hits: within 1.5 m (true')
 print('positions). Success: a hit more than 100 m from the base. Closest: median over the runs')
 print('of the closest the defender came. t_hit: mean time from the first detection to the hit,')
