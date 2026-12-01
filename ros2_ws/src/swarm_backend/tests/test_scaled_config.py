@@ -68,3 +68,16 @@ def test_everything_but_the_drones_and_the_arc_is_surveillance_yaml(config):
     assert same(config.attack, base.attack, 'target_id', 'target_ids')
     assert config.intercept == base.intercept
     assert config.detect == base.detect
+
+
+def test_the_defenders_render_only_the_images_the_detectors_take(config):
+    import yaml
+    from swarm_backend.scenarios.baseline_eval import DEFAULT_DETECT_RATE
+    raw = {d['id']: d.get('model') for d in yaml.safe_load(SCALED.read_text())['drones']}
+    assert {raw[i] for i in config.surveillance.drone_ids} == {'gz_x500_gimbal_cam20'}
+    airframe = SCALED.parents[4] / 'worlds' / 'models' / 'x500_gimbal_cam20' / 'airframe'
+    assert airframe.read_text().strip() == '4019'  # PX4's x500_gimbal airframe (its gimbal)
+    import sys
+    sys.path.insert(0, str(SCALED.parents[4] / 'docker'))
+    import drone_collisions
+    assert drone_collisions.CAMERA_RATE_HZ == DEFAULT_DETECT_RATE

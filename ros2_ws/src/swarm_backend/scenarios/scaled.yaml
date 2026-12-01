@@ -22,46 +22,51 @@ swarm:
 # checks these match evaluation/arc_eval.slots). hive_base's trees stop 120 m from the base,
 # so every slot is at least 30 m from a tree. Slots 3 and 10 (-105 and +105 deg) are on the
 # road, which is flat ground. The slot angle is from north, positive to the east.
+#
+# The defenders are gz_x500_gimbal_cam20: gz_x500_gimbal with its camera rendering 20
+# images a second instead of 30, the rate the detectors take (docker/drone_collisions.py).
+# Twelve cameras at 30 made Gazebo run at a tenth of real time; the extra third was never
+# used.
 drones:
   - id: 0
     spawn_pose: [0.0, 0.0, 0.0]
 
   - id: 1
     spawn_pose: [-38.823, -144.889, 0.0]    # -165 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 2
     spawn_pose: [-106.066, -106.066, 0.0]   # -135 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 3
     spawn_pose: [-144.889, -38.823, 0.0]    # -105 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 4
     spawn_pose: [-144.889, 38.823, 0.0]     # -75 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 5
     spawn_pose: [-106.066, 106.066, 0.0]    # -45 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 6
     spawn_pose: [-38.823, 144.889, 0.0]     # -15 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 7
     spawn_pose: [38.823, 144.889, 0.0]      # +15 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 8
     spawn_pose: [106.066, 106.066, 0.0]     # +45 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 9
     spawn_pose: [144.889, 38.823, 0.0]      # +75 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 10
     spawn_pose: [144.889, -38.823, 0.0]     # +105 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 11
     spawn_pose: [106.066, -106.066, 0.0]    # +135 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
   - id: 12
     spawn_pose: [38.823, -144.889, 0.0]     # +165 deg
-    model: gz_x500_gimbal
+    model: gz_x500_gimbal_cam20
 
   # The hostile drones, parked in the camp on a 5 m ring around drone 0 (5 m apart) between
   # runs; each run moves the ones it flies to their start points. Not out on or beyond the
