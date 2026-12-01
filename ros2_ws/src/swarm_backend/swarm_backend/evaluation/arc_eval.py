@@ -29,7 +29,7 @@ Pure math, world NED, no ROS.
 import math
 import random
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from swarm_backend.config import DetectConfig, InterceptConfig, SurveillanceConfig, Vector3
 from swarm_backend.detect.camera import CameraModel
@@ -108,6 +108,72 @@ def make_intercept_scenario(aspect_deg: float, speed: float, seed: int,
     return scenario, index
 
 
+@dataclass(frozen=True)
+class WaveHostile:
+    """One hostile drone of a wave: its scenario (aspect 0, straight at the base), the
+    defender whose sector it starts in (index, left to right) and when it sets off."""
+    scenario: Scenario
+    designated: int
+    delay: float  # seconds after the first one
+    bearing_deg: float  # where it starts, degrees from the threat heading (-180..180)
+
+
+def wave_bearing_deg(seed: int, k: int) -> float:
+    """The start bearing of hostile `k` (0, 1, ...) of wave `seed`, degrees from the threat
+    heading, anywhere on the circle. Its own random stream: hostile k starts at the same
+    bearing for a seed whatever the number of hostiles, altitude, path or speed."""
+    return random.Random(f'wave-{seed}-{k}').uniform(-180.0, 180.0)
+
+
+def make_wave(seed: int, hostiles: int, speed: float, config: InterceptConfig,
+              surveillance: SurveillanceConfig, altitude: float | None = None,
+              stagger: float = 0.0, approach_m: float = APPROACH_M) -> list[WaveHostile]:
+    """`hostiles` drones at the base from seeded random bearings on the whole circle
+    (wave_bearing_deg; no spacing between them), each straight in like the sector start of
+    make_intercept_scenario: from detect_range + the ring's radius + approach_m out, at
+    `speed`. Hostile k sets off k x `stagger` seconds after the first. `altitude` (m)
+    replaces the drawn one (each hostile draws its own from its own stream)."""
+    if hostiles < 1:
+        raise ValueError('A wave needs at least one hostile drone')
+    if stagger < 0:
+        raise ValueError('stagger must not be negative')
+    bx, by = surveillance.base_position
+    n = len(surveillance.drone_ids)
+    points = slots(surveillance)
+    split = sectors(range(n), surveillance.arc_deg, n)
+    start = min(config.detect_range + surveillance.arc_radius + approach_m, MAX_START_M)
+    heading = surveillance.threat_heading_deg
+    out = []
+    for k in range(hostiles):
+        phi = wave_bearing_deg(seed, k)
+        if altitude is None:
+            draw = random.Random(f'wave-altitude-{seed}-{k}')
+            z = -draw.uniform(config.hostile_altitude_min, config.hostile_altitude_max)
+        else:
+            z = -altitude
+        bearing = math.radians(heading + phi)
+        designated = _sector_of(phi, split)
+        out.append(WaveHostile(
+            scenario=Scenario(
+                aspect_deg=0.0, speed=speed, seed=seed, base=(bx, by, 0.0),
+                interceptor_start=points[designated],
+                target_start=(bx + start * math.cos(bearing), by + start * math.sin(bearing), z),
+                target_goal=(bx, by, z)),
+            designated=designated, delay=k * stagger, bearing_deg=phi))
+    return out
+
+
+def _sector_of(phi: float, split: dict) -> int:
+    """The slot whose sector holds direction `phi` (degrees), or else the nearest one (an
+    arc narrower than the circle does not hold every direction)."""
+    def off(slot):
+        lo, hi = split[slot]
+        if any(lo <= phi + turn <= hi for turn in (-360.0, 0.0, 360.0)):
+            return 0.0
+        return min(abs((phi - edge + 180.0) % 360.0 - 180.0) for edge in (lo, hi))
+    return min(split, key=off)
+
+
 def intercept_grid(config: InterceptConfig, surveillance: SurveillanceConfig,
                    aspects=None, speeds=None, seeds=None) -> list[tuple[Scenario, int]]:
     """Every aspect x speed x seed (default: the config's, seeds 0..eval_runs-1)."""
@@ -155,7 +221,14 @@ class TruthPoint:
     stamp: float
     bodies: dict  # defender index -> world NED position
     cameras: dict  # defender index -> camera pose (ground_truth.camera_pose)
-    hostile: Vector3 | None
+    hostile: Vector3 | None  # the (first) hostile drone, what the scoring below looks at
+    hostiles: dict = field(default_factory=dict)  # every hostile drone: id -> position
+
+
+def for_hostile(truth: list[TruthPoint], hostile_id: int) -> list[TruthPoint]:
+    """The truth as if `hostile_id` were the only hostile drone: what the scoring below
+    needs to score each hostile of a wave (SurveillanceWorld.fly_wave) on its own."""
+    return [replace(p, hostile=p.hostiles.get(hostile_id)) for p in truth]
 
 
 def nearest(items: list, stamps: list[float], t: float):
