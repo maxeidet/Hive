@@ -62,7 +62,7 @@ def sector_bearing_deg(seed: int, index: int, surveillance: SurveillanceConfig) 
     n = len(surveillance.drone_ids)
     if not 0 <= index < n:
         raise ValueError(f'No defender {index} on the arc (0..{n - 1}, left to right)')
-    lo, hi = sectors(range(n), surveillance.arc_deg)[index]
+    lo, hi = sectors(range(n), surveillance.arc_deg, n)[index]
     return random.Random(f'sector-start-{seed}').uniform(lo, hi)
 
 

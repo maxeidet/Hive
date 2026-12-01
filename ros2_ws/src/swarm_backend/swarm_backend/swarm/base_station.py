@@ -217,7 +217,7 @@ class BaseStation:
         patrol = self._patrol_ids()
         sweeping = [d for d in patrol if self.drones[d].back_since is None
                     or now - self.drones[d].back_since >= c.resweep_delay_s]
-        split = sectors([self.drones[d].slot for d in sweeping], c.arc_deg)
+        split = sectors([self.drones[d].slot for d in sweeping], c.arc_deg, len(self.drones))
         may_start = len(patrol) > c.reserve
         orders = []
         for d in patrol:
