@@ -20,7 +20,7 @@ tents, birds) != 0: they collide. Friendlies still collide with each other.
 
 Also x500_gimbal_cam20 (scenarios/scaled.yaml's defenders): x500_gimbal with its camera
 rendering 20 images a second instead of 30, which is all the detectors take (detect/live.py
---rate 20). Twelve cameras made Gazebo crawl; this drops the third of the images nobody
+--rate 20). A dozen cameras made Gazebo crawl; this drops the third of the images nobody
 used. Its gimbal (gimbal_cam20) is the friendly gimbal above; its PX4 airframe is
 x500_gimbal's (worlds/models/x500_gimbal_cam20/airframe).
 

@@ -47,13 +47,25 @@ def test_every_hostile_flies_straight_at_the_base_from_the_same_distance():
                                           sc.target_start[0] - base[0]))
         assert (bearing - w.bearing_deg + 180) % 360 - 180 == pytest.approx(0.0, abs=1e-6)
         # ... in the sector of the defender it is built around
-        lo, hi = arc_eval.sectors(range(12), 360.0, 12)[w.designated]
-        assert any(lo <= w.bearing_deg + turn <= hi for turn in (-360, 0, 360))
+        lo, hi = arc_eval.sectors(range(6), 180.0, 6)[w.designated]
+        assert lo <= w.bearing_deg <= hi
 
 
-def test_bearings_cover_the_whole_circle():
+def test_bearings_cover_the_half_circle_and_stay_on_it():
     bearings = [w.bearing_deg for s in range(30) for w in wave(seed=s)]
+    assert min(bearings) < -75 and max(bearings) > 75
+    assert all(-90 <= b <= 90 for b in bearings)
+
+
+def test_on_the_whole_circle_bearings_go_all_the_way_round():
+    ring = SCALED.surveillance.__class__(**{**vars(SCALED.surveillance), 'arc_deg': 360.0,
+                                            'drone_ids': tuple(range(1, 13))})
+    bearings = [w.bearing_deg for s in range(30)
+                for w in make_wave(s, 4, 4.0, SCALED.intercept, ring)]
     assert min(bearings) < -150 and max(bearings) > 150
+    # the half circle's bearings are the circle's squeezed onto it, seed for seed
+    assert [w.bearing_deg for w in make_wave(3, 4, 4.0, SCALED.intercept, ring)] == \
+        pytest.approx([2 * w.bearing_deg for w in wave(seed=3)])
 
 
 def test_stagger_sends_hostile_k_off_k_times_later():
@@ -92,8 +104,8 @@ def legs(w, hostiles, stagger=0.0, seed=0):
 
 def test_the_world_flies_the_first_n_hostiles_of_the_config():
     w = world(3)
-    assert w.hostile_ids == (13, 14, 15)
-    assert w.hostile_id == 13 and w.hostile is w.hostiles[13]
+    assert w.hostile_ids == (7, 8, 9)
+    assert w.hostile_id == 7 and w.hostile is w.hostiles[7]
     with pytest.raises(RuntimeError, match='hostile drones asked for'):
         SimSurveillance(SCALED, Options(detector='fake', hostiles=7))
     with pytest.raises(RuntimeError):
@@ -103,7 +115,7 @@ def test_the_world_flies_the_first_n_hostiles_of_the_config():
 def test_a_wave_is_shot_down_one_by_one_and_every_killer_returns():
     w = world(3)
     flight = w.fly_wave(legs(w, w.hostile_ids))
-    assert list(flight.hostiles) == [13, 14, 15]
+    assert list(flight.hostiles) == [7, 8, 9]
     killers = [r.killer for r in flight.hostiles.values()]
     assert all(k is not None for k in killers), {
         h: min(j.closest for j in r.judges.values()) for h, r in flight.hostiles.items()}
@@ -113,7 +125,7 @@ def test_a_wave_is_shot_down_one_by_one_and_every_killer_returns():
     assert flight.t_end == pytest.approx(hits[-1])
     assert not w.present  # every hostile removed
     assert all(w.on_patrol(i) for i in w.alive())  # and every killer back on its slot
-    assert flight.killer == flight.hostiles[13].killer  # the first leg's, as fly() gives
+    assert flight.killer == flight.hostiles[7].killer  # the first leg's, as fly() gives
 
 
 def test_stagger_holds_a_hostile_at_its_start_until_its_turn():
@@ -124,8 +136,8 @@ def test_stagger_holds_a_hostile_at_its_start_until_its_turn():
     original = w.observe_truth
 
     def watch(stamp, bodies, hostiles, cameras=None):
-        if w.truth_log is not None and 14 in w.referees and hostiles.get(14) is not None:
-            moved.append((stamp, math.dist(hostiles[14], start)))
+        if w.truth_log is not None and 8 in w.referees and hostiles.get(8) is not None:
+            moved.append((stamp, math.dist(hostiles[8], start)))
         original(stamp, bodies, hostiles, cameras)
     w.observe_truth = watch
     flight = w.fly_wave(two)
@@ -147,13 +159,13 @@ def test_one_hostile_that_gets_through_is_removed_and_the_run_goes_on():
 
 def test_legs_must_be_hostiles_of_the_world_once_each():
     w = world(2)
-    one = legs(w, (13,))[0]
+    one = legs(w, (7,))[0]
     with pytest.raises(ValueError):
         w.fly_wave([])
     with pytest.raises(ValueError):
         w.fly_wave([one, one])
     with pytest.raises(ValueError):
-        w.fly_wave([Leg(16, one.points, one.speed)])
+        w.fly_wave([Leg(10, one.points, one.speed)])
 
 
 # --- baseline_eval --hostiles ------------------------------------------------------------
@@ -170,15 +182,15 @@ def test_baseline_eval_saves_one_line_per_hostile_and_the_wave_verdict(tmp_path,
     for seed in (0, 1):
         wave_rows = [r for r in rows if r['seed'] == seed]
         assert [r['hostile_index'] for r in wave_rows] == [0, 1, 2]
-        assert [r['hostile_id'] for r in wave_rows] == [13, 14, 15]
+        assert [r['hostile_id'] for r in wave_rows] == [7, 8, 9]
         assert [r['launch_delay'] for r in wave_rows] == [0.0, 2.0, 4.0]
         assert {r['hostiles'] for r in wave_rows} == {3}
         assert {r['stagger'] for r in wave_rows} == {2.0}
         defended = all(r['success'] for r in wave_rows)
         assert {r['base_defended'] for r in wave_rows} == {defended}
-        assert all(r['defenders'] == 12 for r in wave_rows)
+        assert all(r['defenders'] == 6 for r in wave_rows)
     out = capsys.readouterr().out
-    assert 'on the whole circle' in out and '2 waves' in out
+    assert 'on the half circle' in out and '2 waves' in out
     assert (tmp_path / 'summary.txt').exists()
 
 

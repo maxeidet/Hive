@@ -1,15 +1,18 @@
-"""scenarios/scaled.yaml: twelve defenders on the whole circle, hostiles 13-18."""
+"""scenarios/scaled.yaml: six defenders on a half circle facing out, hostiles 7-12."""
 import math
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from swarm_backend.config import load_config
 from swarm_backend.evaluation.arc_eval import slots
-from swarm_backend.swarm.arc import sectors, slot_angles
+from swarm_backend.swarm.arc import facing_deg, sectors, slot_angles
 
 SCALED = Path(__file__).resolve().parent.parent / 'scenarios' / 'scaled.yaml'
 SURVEILLANCE = SCALED.with_name('surveillance.yaml')
+REPO = SCALED.parents[4]
 
 
 @pytest.fixture(scope='module')
@@ -17,30 +20,27 @@ def config():
     return load_config(SCALED)
 
 
-def test_twelve_defenders_on_the_whole_circle(config):
+def test_six_defenders_on_a_half_circle_facing_north(config):
     s = config.surveillance
-    assert s.drone_ids == tuple(range(1, 13))
-    assert s.arc_deg == 360.0
-    assert slot_angles(len(s.drone_ids), s.arc_deg) == pytest.approx(
-        [-165 + 30 * k for k in range(12)])
+    assert s.drone_ids == (1, 2, 3, 4, 5, 6)
+    assert s.arc_deg == 180.0 and s.threat_heading_deg == 0.0
+    assert slot_angles(len(s.drone_ids), s.arc_deg) == pytest.approx([-75, -45, -15, 15, 45, 75])
 
 
-def test_slots_are_thirty_degrees_apart_all_the_way_round(config):
-    # No two slots on the same direction: the first and last are 30 degrees apart across
-    # 180, like every other pair of neighbours.
-    angles = slot_angles(12, 360.0)
-    gaps = [(angles[(k + 1) % 12] - angles[k]) % 360 for k in range(12)]
-    assert gaps == pytest.approx([30.0] * 12)
-
-
-def test_sectors_cover_the_circle_without_overlap(config):
-    split = sectors(range(12), config.surveillance.arc_deg, 12)
-    edges = [split[k] for k in range(12)]
-    assert edges[0][0] == -180.0 and edges[-1][1] == 180.0
-    assert all(edges[k][1] == pytest.approx(edges[k + 1][0]) for k in range(11))
-    for k, angle in enumerate(slot_angles(12, 360.0)):
+def test_sectors_cover_the_half_circle_thirty_degrees_each(config):
+    split = sectors(range(6), config.surveillance.arc_deg, 6)
+    assert [split[k] for k in range(6)] == pytest.approx(
+        [(-90 + 30 * k, -60 + 30 * k) for k in range(6)])
+    for k, angle in enumerate(slot_angles(6, 180.0)):
         lo, hi = split[k]
         assert lo < angle < hi  # each defender's own direction is inside its sector
+
+
+def test_every_defender_faces_straight_out(config):
+    s = config.surveillance
+    assert s.face_outward
+    for angle in slot_angles(6, s.arc_deg):
+        assert facing_deg(s.threat_heading_deg, angle, s.arc_deg, s.face_outward) == angle
 
 
 def test_defenders_start_on_the_ground_below_their_slots(config):
@@ -52,8 +52,8 @@ def test_defenders_start_on_the_ground_below_their_slots(config):
 
 
 def test_six_hostiles_parked_in_the_camp_apart_from_each_other(config):
-    assert config.hostile_ids == (13, 14, 15, 16, 17, 18)
-    assert config.attack.target_id == 13
+    assert config.hostile_ids == (7, 8, 9, 10, 11, 12)
+    assert config.attack.target_id == 7
     parked = [config.drone(i).spawn_ned for i in config.hostile_ids]
     base = config.drone(0).spawn_ned
     assert all(math.dist(p, base) <= 7.0 for p in parked)  # hive_base's free camp circle
@@ -64,20 +64,19 @@ def test_everything_but_the_drones_and_the_arc_is_surveillance_yaml(config):
     base = load_config(SURVEILLANCE)
     same = lambda a, b, *skip: {k: v for k, v in vars(a).items() if k not in skip} == {  # noqa: E731
         k: v for k, v in vars(b).items() if k not in skip}
-    assert same(config.surveillance, base.surveillance, 'drone_ids', 'arc_deg')
+    assert same(config.surveillance, base.surveillance, 'drone_ids', 'arc_deg', 'face_outward')
     assert same(config.attack, base.attack, 'target_id', 'target_ids')
     assert config.intercept == base.intercept
     assert config.detect == base.detect
+    assert not base.surveillance.face_outward  # the arc keeps facing the threat
 
 
 def test_the_defenders_render_only_the_images_the_detectors_take(config):
-    import yaml
     from swarm_backend.scenarios.baseline_eval import DEFAULT_DETECT_RATE
     raw = {d['id']: d.get('model') for d in yaml.safe_load(SCALED.read_text())['drones']}
     assert {raw[i] for i in config.surveillance.drone_ids} == {'gz_x500_gimbal_cam20'}
-    airframe = SCALED.parents[4] / 'worlds' / 'models' / 'x500_gimbal_cam20' / 'airframe'
+    airframe = REPO / 'worlds' / 'models' / 'x500_gimbal_cam20' / 'airframe'
     assert airframe.read_text().strip() == '4019'  # PX4's x500_gimbal airframe (its gimbal)
-    import sys
-    sys.path.insert(0, str(SCALED.parents[4] / 'docker'))
+    sys.path.insert(0, str(REPO / 'docker'))
     import drone_collisions
     assert drone_collisions.CAMERA_RATE_HZ == DEFAULT_DETECT_RATE

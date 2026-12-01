@@ -15,7 +15,7 @@ things:
   backend    ros2_ws/src/swarm_backend/mount-backend.sh CMD ARGS  (CMD from BACKEND_COMMANDS)
   scenario   mount-backend.sh scenario NAME [--sim] ARGS, or scenarios/NAME.sh ARGS
   scaled     scenarios/compare_paths.sh ... --hostiles N [--stagger S]: the scaled scenario
-             (scenarios/scaled.yaml, twelve defenders on the whole circle)
+             (scenarios/scaled.yaml, six defenders on a half circle)
 
 Each job runs in a pseudo-terminal (the scripts use `docker exec -it`), so you can type
 at the pxh> prompt or in the swarm shell. Stop sends Ctrl-C first, so drones land.
@@ -85,14 +85,14 @@ BACKEND_COMMANDS = ['shell', 'spawn', 'restart', 'ui', 'mapsnap', 'view', 'faked
 # The config every scenario of this page flies (inside the container). The operator UI
 # gets it too, so it lists their drones (0-4) and shows drone 4 as the hostile.
 SURVEILLANCE_CONFIG = '/workspace/ros2_ws/src/swarm_backend/scenarios/surveillance.yaml'
-# The scaled scenario's: twelve defenders on the whole circle, hostile drones 13-18. The
+# The scaled scenario's: six defenders on a half circle, hostile drones 7-12. The
 # operator UI gets it when asked for (`ui` with config 'scaled').
 SCALED_CONFIG = '/workspace/ros2_ws/src/swarm_backend/scenarios/scaled.yaml'
 MAX_HOSTILES = 6  # scaled.yaml's attack.target_ids
 MAX_STAGGER_S = 120.0
 SCALED_BATCH_RUNS = 3  # seeds per path and altitude: 4 x 3 x 3 = 36 waves, as compare_paths.sh
-# The defender whose RViz a scaled single run opens: drone 7, the slot at +15 deg (north).
-SCALED_RVIZ_DRONE = 7
+# The defender whose RViz a scaled single run opens: drone 3, the slot at -15 deg (north).
+SCALED_RVIZ_DRONE = 3
 SCENARIO_KINDS = ('scenario', 'quick', 'single', 'scaled')  # one at a time: they share the drones
 
 # One-click runs: a scenario launcher with fixed arguments. `sim` adds a --sim dry run (the

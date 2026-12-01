@@ -10,7 +10,7 @@
 The defenders are surveillance.drone_ids (gimbal drones 1-3), the hostile drone is
 attack.target_id (drone 4 in scenarios/surveillance.yaml; `spawn` starts it with the
 defenders), or with Options.hostiles the first N of attack.target_ids (scenarios/
-scaled.yaml: 13-18). None can be drone 0: the start scripts run drone 0's PX4 as the
+scaled.yaml: 7-12). None can be drone 0: the start scripts run drone 0's PX4 as the
 container's own process, so stopping it stops the container.
 
 Every run each hostile drone is restarted on the ground below its start point and climbs.

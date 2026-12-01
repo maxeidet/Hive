@@ -129,8 +129,8 @@
     </div>
 
     <div class="card">
-      <h2>Scaled: whole circle</h2>
-      <div class="muted" style="font-size:11px;margin-bottom:6px">Twelve defenders round the base, waves of hostile drones from random bearings (scenarios/scaled.yaml). Only the drones a run needs are started.</div>
+      <h2>Scaled: half circle</h2>
+      <div class="muted" style="font-size:11px;margin-bottom:6px">Six defenders on a half circle north of the base, facing out; waves of hostile drones from random bearings on it (scenarios/scaled.yaml). Only the drones a run needs are started.</div>
       <div class="row">
         <div><label for="c-hostiles">Hostiles</label><select id="c-hostiles"></select></div>
         <div><label for="c-stagger" title="Hostile k sets off k × this many seconds after the first; 0 = all at once">Stagger (s)</label><input type="text" id="c-stagger" value="0" inputmode="decimal"></div>
@@ -149,11 +149,11 @@
           <div><label for="c-alt">Hostile altitude</label><select id="c-alt"></select></div>
           <div style="flex:0 0 70px"><label for="c-runs">Runs</label><input type="text" id="c-runs" value="1" inputmode="numeric"></div>
         </div>
-        <label class="check" id="c-rviz-label"><input type="checkbox" id="c-rviz" checked> Open RViz for drone 7</label>
+        <label class="check" id="c-rviz-label"><input type="checkbox" id="c-rviz" checked> Open RViz for drone 3</label>
         <div class="buttons"><button class="primary" id="c-run">Run single (setup above)</button></div>
       </details>
       <label class="check"><input type="checkbox" id="c-sim"> --sim (fast simulation, no Gazebo)</label>
-      <div class="buttons"><button id="c-ui" title="mount-backend.sh ui with scenarios/scaled.yaml: all twelve defenders, 13-18 as hostile">Operator UI (scaled)</button></div>
+      <div class="buttons"><button id="c-ui" title="mount-backend.sh ui with scenarios/scaled.yaml: the six defenders, 7-12 as hostile">Operator UI (scaled)</button></div>
       <div class="muted" id="scaled-note" style="font-size:11px;margin-top:6px"></div>
     </div>
 

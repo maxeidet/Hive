@@ -32,8 +32,8 @@ detect/scenario.py + metrics.py), placed on the arc by evaluation/arc_eval.py:
   summary    print the report's tables from the saved runs (no Gazebo needed).
 
 --hostiles N (intercept only) flies waves instead: the scaled scenario's N hostile drones
-(scenarios/scaled.yaml, the default config then: twelve defenders on the whole circle)
-at once from seeded random bearings anywhere on the circle (arc_eval.make_wave), straight
+(scenarios/scaled.yaml, the default config then: six defenders on a half circle) at
+once from seeded random bearings anywhere on the arc (arc_eval.make_wave), straight
 at the base; --stagger S sends hostile k off k x S seconds after the first. Every
 hostile is scored on its own as above (one line each in intercept.jsonl, with
 hostile_index and the wave's seed), and the run as a whole: base_defended when every
@@ -388,7 +388,7 @@ def parser() -> argparse.ArgumentParser:
                         'defender\'s sector (2: the middle 30 degrees), straight at the base')
     p.add_argument('--hostiles', type=int, default=None, metavar='N',
                    help='intercept: fly waves of N hostile drones at once from random bearings '
-                        'on the whole circle (the scaled scenario; default config '
+                        'on the arc (the scaled scenario; default config '
                         'scenarios/scaled.yaml)')
     p.add_argument('--stagger', type=float, default=0.0, metavar='S',
                    help='with --hostiles: hostile k sets off k x S seconds after the first '
@@ -445,8 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out = common.with_tag(default, tag)
         if args.path != 'straight':
             args.out = args.out.with_name(f'{args.out.name}_{args.path}')
-    where = ((tag or 'Baseline') + (' on the whole circle' if wave else ' on the arc')
-             + (' (fast simulation)' if args.sim else ''))
+    where = (tag or 'Baseline') + ' on the arc' + (' (fast simulation)' if args.sim else '')
     attack = 'MPC' if args.guidance == 'mpc' else 'pure pursuit'
     way = None
     if args.path != 'straight':
@@ -457,6 +456,11 @@ def main(argv: list[str] | None = None) -> int:
             return inbound(start, goal, args.path, args.path_amplitude, args.path_wavelength)
     config = load_config(common.config_path(
         args.config, common.SCALED_CONFIG if wave else common.SURVEILLANCE_CONFIG))
+    if wave:  # the scaled scenario's ring: a half circle in scaled.yaml
+        arc = config.surveillance.arc_deg
+        shape = ('whole circle' if arc >= 360 else 'half circle' if arc == 180
+                 else f'{arc:g} degree arc')
+        where = where.replace(' on the arc', f' on the {shape}', 1)
     if wave and args.hostiles > len(config.hostile_ids):
         p.error(f'--hostiles {args.hostiles}: the config has {len(config.hostile_ids)} hostile '
                 f'drones (attack.target_ids {list(config.hostile_ids)})')

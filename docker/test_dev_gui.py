@@ -486,7 +486,7 @@ def test_no_second_rviz_when_one_already_runs(gui):
     assert len(views(app)) == 1
 
 
-# ---- the scaled scenario (whole circle, waves of hostiles) ----
+# ---- the scaled scenario (half circle, waves of hostiles) ----
 
 def test_scaled_batch_command(tmp_path):
     argv, title, yolo = dev_gui.scaled_argv(
@@ -569,7 +569,7 @@ def test_operator_ui_gets_the_scaled_config_when_asked(server, monkeypatch):
     assert seen['env'] == {'SWARM_CONFIG': dev_gui.SCALED_CONFIG}
 
 
-def test_scaled_single_opens_rviz_for_drone_7_but_the_batch_does_not(tmp_path):
+def test_scaled_single_opens_rviz_for_drone_3_but_the_batch_does_not(tmp_path):
     app = dev_gui.DevGui(token='t', booking_path=tmp_path / 'none.json', darwin=False,
                          models_dir=tmp_path)
     app.jobs = FakeJobs()
@@ -577,11 +577,11 @@ def test_scaled_single_opens_rviz_for_drone_7_but_the_batch_does_not(tmp_path):
     app.status.get = lambda: {'gazebo': True}
     single = app.start_job({'kind': 'scaled', 'mode': 'single', 'setup': 'baseline',
                             'path': 'straight', 'hostiles': 3})
-    app.auto_views(cams(2, 7))
-    assert [v.argv[1:] for v in views(app)] == [['view', '7']]
+    app.auto_views(cams(2, 3))
+    assert [v.argv[1:] for v in views(app)] == [['view', '3']]
     FakeJobs.finish(single, 0)
     app.start_job({'kind': 'scaled', 'mode': 'batch', 'setup': 'baseline', 'hostiles': 3})
-    app.auto_views(cams(2, 7))
+    app.auto_views(cams(2, 3))
     assert len(views(app)) == 1
 
 
@@ -590,4 +590,4 @@ def test_config_lists_the_scaled_limits(server):
     code, cfg = call(base + '/api/config')
     assert code == 200
     assert cfg['scaled'] == {'max_hostiles': 6, 'max_stagger': dev_gui.MAX_STAGGER_S,
-                             'rviz_drone': 7}
+                             'rviz_drone': 3}

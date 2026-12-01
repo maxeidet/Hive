@@ -17,7 +17,7 @@
 #   scenarios/baseline_eval.sh intercept --restart-each-run ...   restart Gazebo (and every
 #                                drone) between runs, so each run starts from a fresh world
 #   scenarios/baseline_eval.sh intercept --hostiles 4 [--stagger 5] ...   the scaled scenario:
-#                                scenarios/scaled.yaml (twelve defenders on the whole circle),
+#                                scenarios/scaled.yaml (six defenders on a half circle),
 #                                waves of N hostile drones; only the first N hostiles are
 #                                started. The defenders already start below their slots.
 #

@@ -37,7 +37,7 @@
 #   scenarios/compare_paths.sh 1 --restart-each-run   Gazebo and every drone restarted before
 #                                                 each run: a fresh world per run (slower)
 #   scenarios/compare_paths.sh 3 --hostiles 4    the scaled scenario: scenarios/scaled.yaml,
-#                                                 twelve defenders on the whole circle and
+#                                                 six defenders on a half circle and
 #                                                 waves of 4 hostile drones from random
 #                                                 bearings (1-6); the same paths, altitudes
 #                                                 and seeds, a wave per run. Saved in
@@ -110,7 +110,7 @@ for i in "${!args[@]}"; do
 done
 STAMP=$(date +%Y-%m-%d_%H%M%S)_$SETUP${ONLY:+_${ONLY//,/_}}
 FOLDER=path_compare
-# What each run flies: drone 4 in drone 2's sector, or a wave on the whole circle.
+# What each run flies: drone 4 in drone 2's sector, or a wave on scaled.yaml's arc.
 SCENARIO=(--aspects 0 --sector 2)
 if [ -n "$HOSTILES" ]; then
   FOLDER=scaled_compare
@@ -237,7 +237,7 @@ for label in names:
 print('Setup: ' + ('; '.join(sorted(s for s in setups if s)) or '?'))
 flying = ', '.join(f'{a:.0f}' for a in defenders) or '?'
 if hostiles:
-    print(f'Scaled: twelve defenders on the whole circle, waves of {hostiles} hostile drones; every')
+    print(f'Scaled: six defenders on a half circle, waves of {hostiles} hostile drones; every')
     print('hostile is one run in the columns below but Defended. Defended: waves in which every')
     print('hostile was hit more than 100 m from the base.')
 print(f'Alt: drone 4\'s altitude in m (the defenders fly at {flying} m). Hits: within 1.5 m (true')
