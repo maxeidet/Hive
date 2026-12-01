@@ -95,8 +95,8 @@ class SimSurveillance(SurveillanceWorld):
         self._next_tick = 0.0
 
     def _attack_maker(self, drone, inbox):
-        def make(guard):
-            return make_attack(self.options.guidance, drone, inbox, self.attack_config,
+        def make(guard, attack):
+            return make_attack(self.options.guidance, drone, inbox, attack,
                                self.swarm_config.intercept, self.clock, guard=guard,
                                keep_recent_s=STALE_DETECTION_S)
         return make

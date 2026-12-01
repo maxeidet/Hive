@@ -17,6 +17,7 @@ must not start an attack), and is_friendly() tells the ROS node to drop detectio
 are where another defender is (from their status messages), so a defender never attacks
 a neighbour on the arc or one flying back to its slot.
 """
+import dataclasses
 import math
 from collections.abc import Callable
 
@@ -25,7 +26,7 @@ from swarm_backend.intercept.attack import AttackAction, DetectionInbox, State
 from swarm_backend.swarm.base_station import Mode, Order
 from swarm_backend.swarm.messages import EventMsg, SightingMsg, StatusMsg
 from swarm_backend.px4.drone import Drone, pitch_yaw_deg, wrap_deg
-from swarm_backend.swarm.arc import aim_bearing_deg, arc_points, slot_angles
+from swarm_backend.swarm.arc import aim_bearing_deg, arc_points, facing_deg, slot_angles
 
 RETURN_TOLERANCE_M = 1.5
 STALE_DETECTION_S = 1.0  # no target_position this long and the run of detections is over
@@ -38,20 +39,28 @@ class PatrolAction:
 
     def __init__(self, drone: Drone, inbox: DetectionInbox, attack_config: AttackConfig,
                  config: SurveillanceConfig, slot: int, clock: Callable[[], float | None],
-                 make_attack: Callable[[Vector3], AttackAction] | None = None):
+                 make_attack: Callable[[Vector3, AttackConfig], AttackAction] | None = None):
         """`slot` counts from the left of the arc (0 .. len(config.drone_ids) - 1).
-        `make_attack(guard)` gives a fresh attack for each engagement (default the
-        baseline's AttackAction; intercept/mpc_attack.make_attack for the MPC)."""
+        `make_attack(guard, attack_config)` gives a fresh attack for each engagement
+        (default the baseline's AttackAction; intercept/mpc_attack.make_attack for the
+        MPC). The attack_config it gets is this drone's: on the full circle its
+        search_heading_deg is the drone's own outward direction (arc.facing_deg)."""
+        n = len(config.drone_ids)
+        self.slot_angle = slot_angles(n, config.arc_deg)[slot]
+        self.heading = math.radians(config.threat_heading_deg)
+        # Where the nose points at the slot and where a lost attack searches.
+        self.facing = math.radians(facing_deg(config.threat_heading_deg, self.slot_angle,
+                                              config.arc_deg))
+        if self.facing != self.heading:
+            attack_config = dataclasses.replace(attack_config,
+                                                search_heading_deg=math.degrees(self.facing))
         self.make_attack = make_attack or (
-            lambda guard: AttackAction(drone, inbox, attack_config, clock, guard=guard))
+            lambda guard, attack: AttackAction(drone, inbox, attack, clock, guard=guard))
         self.drone = drone
         self.inbox = inbox
         self.attack_config = attack_config
         self.config = config
         self.clock = clock
-        n = len(config.drone_ids)
-        self.slot_angle = slot_angles(n, config.arc_deg)[slot]
-        self.heading = math.radians(config.threat_heading_deg)
         bx, by = config.base_position
         self.slot_point = arc_points((bx, by, drone.home[2] - config.altitude), self.heading,
                                      config.arc_radius, n, config.arc_deg)[slot]
@@ -187,7 +196,7 @@ class PatrolAction:
         self.mode = Mode.ENGAGE
         self._contact_sent = self._lost_sent = False
         self._engage_started = self.clock() or 0.0
-        self.attack = self.make_attack(self.slot_point)
+        self.attack = self.make_attack(self.slot_point, self.attack_config)
         self.attack.start()
 
     def _begin_return(self) -> None:
@@ -200,7 +209,7 @@ class PatrolAction:
     # --- the camera -----------------------------------------------------------
 
     def _fly_to_slot(self) -> None:
-        self.drone.set_position(*self.slot_point, yaw=self.heading)
+        self.drone.set_position(*self.slot_point, yaw=self.facing)
 
     def _sweep(self, dt: float) -> None:
         """Move the aim point across the sector, seen from the base; hold the slot's own
@@ -223,7 +232,7 @@ class PatrolAction:
         c = self.config
         bearing = aim_bearing_deg(self.drone.position, c.base_position, self.heading, self._phi,
                                   c.arc_radius + c.aim_beyond_arc)
-        nose = (math.degrees(self.heading) if self.drone.attitude is None
+        nose = (math.degrees(self.facing) if self.drone.attitude is None
                 else pitch_yaw_deg(self.drone.attitude)[1])
         try:
             self.drone.aim_gimbal(self.attack_config.search_pitch_deg, wrap_deg(bearing - nose))

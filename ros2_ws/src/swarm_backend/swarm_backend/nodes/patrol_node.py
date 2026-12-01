@@ -55,8 +55,8 @@ class PatrolNode:
         slot = self.config.drone_ids.index(drone_id)
         self.patrol = PatrolAction(
             self.drone, self.inbox, swarm_config.attack, self.config, slot, self.clock,
-            make_attack=lambda guard: make_attack(
-                guidance, self.drone, self.inbox, swarm_config.attack, swarm_config.intercept,
+            make_attack=lambda guard, attack: make_attack(
+                guidance, self.drone, self.inbox, attack, swarm_config.intercept,
                 self.clock, guard=guard, keep_recent_s=STALE_DETECTION_S))
         node.create_subscription(PointStamped, topic(drone_id, POSITION_TOPIC),
                                  self._on_position, 10)
