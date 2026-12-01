@@ -484,3 +484,110 @@ def test_no_second_rviz_when_one_already_runs(gui):
     app.jobs.start('backend', 'view 2', ['mount-backend.sh', 'view', '2'], None)  # opened by hand
     app.auto_views(cams(2))
     assert len(views(app)) == 1
+
+
+# ---- the scaled scenario (whole circle, waves of hostiles) ----
+
+def test_scaled_batch_command(tmp_path):
+    argv, title, yolo = dev_gui.scaled_argv(
+        {'mode': 'batch', 'setup': 'baseline', 'hostiles': '4'}, models_dir=tmp_path)
+    assert argv[0].endswith('scenarios/compare_paths.sh')
+    assert argv[1:] == ['3', '--setup', 'baseline', '--hostiles', '4']
+    assert not yolo and '36' in title and '4 hostiles' in title
+    argv, title, _ = dev_gui.scaled_argv(
+        {'mode': 'batch', 'setup': 'baseline', 'hostiles': 2, 'stagger': '5', 'sim': True},
+        models_dir=tmp_path)
+    assert argv[1:] == ['3', '--setup', 'baseline', '--hostiles', '2', '--stagger', '5', '--sim']
+    assert '5 s apart' in title and '--sim' in title
+
+
+def test_scaled_single_command(tmp_path):
+    argv, title, _ = dev_gui.scaled_argv(
+        {'mode': 'single', 'setup': 'baseline', 'path': 'weave_15m', 'altitude': '10',
+         'runs': '2', 'hostiles': '6', 'stagger': '2.5'}, models_dir=tmp_path)
+    assert argv[1:] == ['2', '--paths', 'weave_15m', '--setup', 'baseline', '--hostiles', '6',
+                        '--stagger', '2.5', '--altitude-offsets', '10', '--restart-each-run']
+    assert 'scaled' in title and '6 hostiles' in title
+    argv, _, _ = dev_gui.scaled_argv(
+        {'mode': 'single', 'setup': 'baseline', 'path': 'straight', 'altitude': 'all',
+         'hostiles': '1', 'sim': True}, models_dir=tmp_path)
+    assert argv[1:] == ['1', '--paths', 'straight', '--setup', 'baseline', '--hostiles', '1',
+                        '--sim']
+
+
+@pytest.mark.parametrize('req', [
+    {'mode': 'loop', 'setup': 'baseline'},
+    {'mode': 'batch', 'setup': 'magic'},
+    {'mode': 'batch', 'setup': 'baseline', 'hostiles': '0'},
+    {'mode': 'batch', 'setup': 'baseline', 'hostiles': '7'},
+    {'mode': 'batch', 'setup': 'baseline', 'hostiles': '2; rm'},
+    {'mode': 'batch', 'setup': 'baseline', 'stagger': '-1'},
+    {'mode': 'batch', 'setup': 'baseline', 'stagger': '500'},
+    {'mode': 'batch', 'setup': 'baseline', 'stagger': 'soon'},
+    {'mode': 'single', 'setup': 'baseline', 'path': 'loop'},
+    {'mode': 'single', 'setup': 'baseline', 'path': 'straight', 'runs': '99'},
+])
+def test_scaled_rejects_bad_values(req, tmp_path):
+    with pytest.raises(dev_gui.BadRequest):
+        dev_gui.scaled_argv(req, models_dir=tmp_path)
+
+
+def test_scaled_yolo_needs_weights_except_in_sim(tmp_path):
+    req = {'mode': 'batch', 'setup': 'yolo-bytetrack-mpc', 'hostiles': '3'}
+    with pytest.raises(dev_gui.BadRequest, match='weights'):
+        dev_gui.scaled_argv(req, models_dir=tmp_path)
+    _, _, yolo = dev_gui.scaled_argv({**req, 'sim': True}, models_dir=tmp_path)
+    assert yolo
+
+
+def test_scaled_refused_while_a_scenario_runs_and_blocks_others(server, tmp_path):
+    app, base = server
+    flying = app.jobs.start('single', 'flying', ['sleep', '10'], tmp_path)
+    code, body = call(base + '/api/jobs', {'kind': 'scaled', 'mode': 'batch', 'setup': 'baseline',
+                                           'hostiles': 2, 'sim': True})
+    assert code == 400 and 'already running' in body['error']
+    flying.stop(grace_s=1.0)
+    waves = app.jobs.start('scaled', 'waves', ['sleep', '10'], tmp_path)
+    code, body = call(base + '/api/jobs', {'kind': 'quick', 'id': 'compare-baseline', 'sim': True})
+    assert code == 400 and 'already running' in body['error']
+    waves.stop(grace_s=1.0)
+
+
+def test_scaled_refused_when_booked(server):
+    app, base = server  # booked by someone-else
+    code, body = call(base + '/api/jobs', {'kind': 'scaled', 'mode': 'batch', 'setup': 'baseline'})
+    assert code == 400 and 'booked' in body['error']
+
+
+def test_operator_ui_gets_the_scaled_config_when_asked(server, monkeypatch):
+    app, _ = server
+    monkeypatch.setenv('SWARM_CONFIG', '/elsewhere.yaml')  # asking for it wins over this
+    seen = {}
+    monkeypatch.setattr(app.jobs, 'start', lambda kind, title, argv, cwd, env=None: seen.update(env=env) or
+                        type('J', (), {'summary': lambda self: {}})())
+    app.start_job({'kind': 'backend', 'command': 'ui', 'config': 'scaled'})
+    assert seen['env'] == {'SWARM_CONFIG': dev_gui.SCALED_CONFIG}
+
+
+def test_scaled_single_opens_rviz_for_drone_7_but_the_batch_does_not(tmp_path):
+    app = dev_gui.DevGui(token='t', booking_path=tmp_path / 'none.json', darwin=False,
+                         models_dir=tmp_path)
+    app.jobs = FakeJobs()
+    app.status.refresh = lambda: None
+    app.status.get = lambda: {'gazebo': True}
+    single = app.start_job({'kind': 'scaled', 'mode': 'single', 'setup': 'baseline',
+                            'path': 'straight', 'hostiles': 3})
+    app.auto_views(cams(2, 7))
+    assert [v.argv[1:] for v in views(app)] == [['view', '7']]
+    FakeJobs.finish(single, 0)
+    app.start_job({'kind': 'scaled', 'mode': 'batch', 'setup': 'baseline', 'hostiles': 3})
+    app.auto_views(cams(2, 7))
+    assert len(views(app)) == 1
+
+
+def test_config_lists_the_scaled_limits(server):
+    _, base = server
+    code, cfg = call(base + '/api/config')
+    assert code == 200
+    assert cfg['scaled'] == {'max_hostiles': 6, 'max_stagger': dev_gui.MAX_STAGGER_S,
+                             'rviz_drone': 7}

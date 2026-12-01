@@ -129,6 +129,35 @@
     </div>
 
     <div class="card">
+      <h2>Scaled: whole circle</h2>
+      <div class="muted" style="font-size:11px;margin-bottom:6px">Twelve defenders round the base, waves of hostile drones from random bearings (scenarios/scaled.yaml). Only the drones a run needs are started.</div>
+      <div class="row">
+        <div><label for="c-hostiles">Hostiles</label><select id="c-hostiles"></select></div>
+        <div><label for="c-stagger" title="Hostile k sets off k × this many seconds after the first; 0 = all at once">Stagger (s)</label><input type="text" id="c-stagger" value="0" inputmode="decimal"></div>
+      </div>
+      <label for="c-setup">Setup</label>
+      <select id="c-setup"></select>
+      <div class="quick" id="c-batch" style="margin-top:8px">
+        <button data-setup="baseline">36 runs scaled: baseline<small>4 paths × 3 altitudes × 3 seeds, a wave each. Many hours in Gazebo.</small></button>
+        <button data-setup="yolo-bytetrack-mpc">36 runs scaled: YOLO + ByteTrack + MPC<small>The same 36 waves. Many hours in Gazebo.</small></button>
+      </div>
+      <details style="margin-top:8px" open>
+        <summary>Single scaled run</summary>
+        <label for="c-path">Hostile path</label>
+        <select id="c-path"></select>
+        <div class="row">
+          <div><label for="c-alt">Hostile altitude</label><select id="c-alt"></select></div>
+          <div style="flex:0 0 70px"><label for="c-runs">Runs</label><input type="text" id="c-runs" value="1" inputmode="numeric"></div>
+        </div>
+        <label class="check" id="c-rviz-label"><input type="checkbox" id="c-rviz" checked> Open RViz for drone 7</label>
+        <div class="buttons"><button class="primary" id="c-run">Run single (setup above)</button></div>
+      </details>
+      <label class="check"><input type="checkbox" id="c-sim"> --sim (fast simulation, no Gazebo)</label>
+      <div class="buttons"><button id="c-ui" title="mount-backend.sh ui with scenarios/scaled.yaml: all twelve defenders, 13-18 as hostile">Operator UI (scaled)</button></div>
+      <div class="muted" id="scaled-note" style="font-size:11px;margin-top:6px"></div>
+    </div>
+
+    <div class="card">
       <h2>Container</h2>
       <div class="row">
         <div><label for="world">World</label><select id="world"></select></div>
@@ -298,6 +327,12 @@ async function init() {
   pairs($('g-path'), config.single.paths);
   pairs($('g-setup'), config.single.setups);
   pairs($('g-alt'), config.single.altitudes);
+  pairs($('c-setup'), config.single.setups);
+  pairs($('c-path'), config.single.paths);
+  pairs($('c-alt'), config.single.altitudes);
+  fill($('c-hostiles'), Array.from({length: config.scaled.max_hostiles}, (_, i) => String(i + 1)));
+  $('c-hostiles').value = String(Math.min(4, config.scaled.max_hostiles));
+  $('c-rviz-label').lastChild.textContent = ` Open RViz for drone ${config.scaled.rviz_drone} (detection boxes)`;
   fill($('s-name'), config.scenarios, s => s.type === 'module' ? `${s.name}  (mount-backend.sh scenario)` : s.name);
   $('s-name').onchange = () => {
     const s = config.scenarios.find(x => x.name === $('s-name').value);
@@ -397,7 +432,7 @@ let lastStatus = null;
 
 // A running scenario of this page: one at a time, they share the drones.
 function scenarioJob() {
-  return jobs.find(j => ['scenario', 'quick', 'single'].includes(j.kind) && j.running);
+  return jobs.find(j => ['scenario', 'quick', 'single', 'scaled'].includes(j.kind) && j.running);
 }
 
 function renderSingle(s) {
@@ -420,6 +455,63 @@ async function startSingle(confirmBooking = false) {
                 altitude: $('g-alt').value, runs: $('g-runs').value.trim(),
                 spawn_at_slots: $('g-slots').checked, rviz: $('g-rviz').checked,
                 sim, confirm_booking: confirmBooking});
+}
+
+function scaledWave() {
+  return {hostiles: $('c-hostiles').value, stagger: $('c-stagger').value.trim() || '0'};
+}
+
+function renderScaled(s) {
+  const sim = $('c-sim').checked;
+  const busy = scenarioJob();
+  const stagger = Number($('c-stagger').value.trim() || '0');
+  const badStagger = !(stagger >= 0 && stagger <= config.scaled.max_stagger);
+  const noWeights = setup => setup !== 'baseline' && !sim && !s.has_weights;
+  const blocked = !!busy || (!sim && !s.gazebo) || badStagger;
+  for (const b of $('c-batch').children) {
+    b.disabled = blocked || noWeights(b.dataset.setup);
+    b.title = noWeights(b.dataset.setup) ? 'No YOLO weights in models/ yet (see the YOLO weights light)' : '';
+  }
+  $('c-run').disabled = blocked || noWeights($('c-setup').value);
+  $('c-ui').disabled = !s.container || !!backendJob('ui');
+  $('scaled-note').textContent = busy ? `Running: ${busy.title}. One scenario at a time (they share the drones).`
+    : !sim && !s.gazebo ? 'Start the container (Gazebo) first, or tick --sim.'
+    : badStagger ? `Stagger: 0-${config.scaled.max_stagger} seconds.`
+    : noWeights($('c-setup').value) ? 'No YOLO weights in models/ yet: the YOLO setup cannot run.'
+    : backendJob('ui') ? 'An operator UI already runs: stop it first to start the scaled one.' : '';
+}
+
+async function confirmLong(what, sim, confirmBooking) {
+  // true: go on; false: cancelled. Asks about the booking like the other long runs.
+  if (sim || confirmBooking) return true;
+  if (!confirm(`${what}\n\nThe defenders fly in Gazebo the whole time. Start?`)) return false;
+  if (pre && pre.booking.blocks
+      && !confirm(`The machine is booked by ${pre.booking.account || 'someone else'}. Have you asked, and start anyway?`)) return false;
+  return true;
+}
+
+async function startScaledBatch(setup) {
+  const sim = $('c-sim').checked;
+  const label = `36 scaled runs, ${setup}, ${$('c-hostiles').value} hostiles`;
+  if (!await confirmLong(label + ' (many hours)', sim, false)) return;
+  await runJob({kind: 'scaled', mode: 'batch', setup, ...scaledWave(), sim, confirm_booking: !sim});
+}
+
+async function startScaledSingle() {
+  const sim = $('c-sim').checked;
+  if (!sim && pre && pre.booking.blocks
+      && !confirm(`The machine is booked by ${pre.booking.account || 'someone else'}. Have you asked, and start anyway?`)) return;
+  await runJob({kind: 'scaled', mode: 'single', setup: $('c-setup').value, path: $('c-path').value,
+                altitude: $('c-alt').value, runs: $('c-runs').value.trim(), rviz: $('c-rviz').checked,
+                ...scaledWave(), sim, confirm_booking: !sim});
+}
+
+async function openScaledUi() {
+  uiWindow = window.open('', '_blank');
+  if (uiWindow) uiWindow.document.write('<body style="background:#0a1113;color:#85979a;font:14px system-ui;padding:24px">Starting the operator UI for the scaled scenario…</body>');
+  const job = await runJob({kind: 'backend', command: 'ui', args: '', config: 'scaled'}, false);
+  if (job) uiJobId = job.id;
+  else if (uiWindow) { uiWindow.close(); uiWindow = null; }
 }
 
 function renderQuick(s) {
@@ -539,6 +631,7 @@ async function refreshStatus() {
   lastStatus = s;
   renderQuick(s);
   renderSingle(s);
+  renderScaled(s);
   const containerJob = jobs.find(j => j.kind === 'container' && j.running);
   $('start').disabled = !!containerJob;
   $('stop-container').disabled = !containerJob;
@@ -573,6 +666,11 @@ $('drone0').onchange = () => { $('model').disabled = !$('drone0').checked; };
 $('gui').onchange = () => { $('gzwin').disabled = $('gui').value === 'headless'; };
 $('q-sim').onchange = () => lastStatus && renderQuick(lastStatus);
 $('g-run').onclick = () => startSingle();
+for (const b of $('c-batch').children) b.onclick = () => startScaledBatch(b.dataset.setup);
+$('c-run').onclick = () => startScaledSingle();
+$('c-ui').onclick = () => openScaledUi();
+for (const id of ['c-sim', 'c-setup', 'c-hostiles']) $(id).onchange = () => lastStatus && renderScaled(lastStatus);
+$('c-stagger').oninput = () => lastStatus && renderScaled(lastStatus);
 for (const id of ['g-sim', 'g-setup']) $(id).onchange = () => lastStatus && renderSingle(lastStatus);
 $('recheck').onclick = loadPreflight;
 $('stop-container').onclick = async () => {
