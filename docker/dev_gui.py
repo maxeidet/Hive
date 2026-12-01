@@ -14,6 +14,8 @@ things:
   container  docker/start-stellar.sh -m MODEL -w WORLD --native-gui|--vnc|--headless --gpu|--no-gpu
   backend    ros2_ws/src/swarm_backend/mount-backend.sh CMD ARGS  (CMD from BACKEND_COMMANDS)
   scenario   mount-backend.sh scenario NAME [--sim] ARGS, or scenarios/NAME.sh ARGS
+  scaled     scenarios/compare_paths.sh ... --hostiles N [--stagger S]: the scaled scenario
+             (scenarios/scaled.yaml, six defenders on a half circle)
 
 Each job runs in a pseudo-terminal (the scripts use `docker exec -it`), so you can type
 at the pxh> prompt or in the swarm shell. Stop sends Ctrl-C first, so drones land.
@@ -83,6 +85,15 @@ BACKEND_COMMANDS = ['shell', 'spawn', 'restart', 'ui', 'mapsnap', 'view', 'faked
 # The config every scenario of this page flies (inside the container). The operator UI
 # gets it too, so it lists their drones (0-4) and shows drone 4 as the hostile.
 SURVEILLANCE_CONFIG = '/workspace/ros2_ws/src/swarm_backend/scenarios/surveillance.yaml'
+# The scaled scenario's: six defenders on a half circle, hostile drones 7-12. The
+# operator UI gets it when asked for (`ui` with config 'scaled').
+SCALED_CONFIG = '/workspace/ros2_ws/src/swarm_backend/scenarios/scaled.yaml'
+MAX_HOSTILES = 6  # scaled.yaml's attack.target_ids
+MAX_STAGGER_S = 120.0
+SCALED_BATCH_RUNS = 3  # seeds per path and altitude: 4 x 3 x 3 = 36 waves, as compare_paths.sh
+# The defender whose RViz a scaled single run opens: drone 3, the slot at -15 deg (north).
+SCALED_RVIZ_DRONE = 3
+SCENARIO_KINDS = ('scenario', 'quick', 'single', 'scaled')  # one at a time: they share the drones
 
 # One-click runs: a scenario launcher with fixed arguments. `sim` adds a --sim dry run (the
 # fast simulation, minutes, no Gazebo; it uses a fake detector, so it needs no weights).
@@ -410,6 +421,65 @@ def single_argv(req: dict, backend_dir: Path = BACKEND_DIR,
     return argv, title + (' (--sim)' if sim else ''), yolo
 
 
+def scaled_argv(req: dict, backend_dir: Path = BACKEND_DIR,
+                models_dir: Path = MODELS_DIR) -> tuple[list[str], str, bool]:
+    """compare_paths.sh --hostiles N for the scaled scenario: (argv, title, uses YOLO).
+    `mode` 'batch' flies the 36 cases (every path and altitude, SCALED_BATCH_RUNS seeds);
+    'single' one path and altitude (`path`, `altitude`, `runs`) with a fresh Gazebo world
+    per run, like the single runs above."""
+    mode, setup = req.get('mode'), req.get('setup')
+    if mode not in ('batch', 'single'):
+        raise BadRequest(f'unknown mode: {mode!r}')
+    if setup not in dict(SINGLE_SETUPS):
+        raise BadRequest(f'unknown setup: {setup!r}')
+    try:
+        hostiles = int(req.get('hostiles', 4))
+    except (TypeError, ValueError) as e:
+        raise BadRequest('hostiles must be a number') from e
+    if not 1 <= hostiles <= MAX_HOSTILES:
+        raise BadRequest(f'hostiles must be 1-{MAX_HOSTILES}')
+    try:
+        stagger = float(req.get('stagger', 0) or 0)
+    except (TypeError, ValueError) as e:
+        raise BadRequest('stagger must be seconds') from e
+    if not 0 <= stagger <= MAX_STAGGER_S:
+        raise BadRequest(f'stagger must be 0-{MAX_STAGGER_S:g} s')
+    sim = bool(req.get('sim'))
+    yolo = setup != 'baseline'
+    if yolo and not sim and not has_weights(models_dir):
+        raise BadRequest('no YOLO weights in models/ yet: wait for the download (the YOLO '
+                         'weights light), or pick the baseline')
+    wave = ['--hostiles', str(hostiles)] + (['--stagger', f'{stagger:g}'] if stagger else [])
+    who = f'{hostiles} hostile{"s" if hostiles > 1 else ""}' + (
+        f' {stagger:g} s apart' if stagger and hostiles > 1 else '')
+    if mode == 'batch':
+        args = [str(SCALED_BATCH_RUNS), '--setup', setup, *wave]
+        title = f'scaled 36 runs, {setup}, {who}'
+    else:
+        path, altitude = req.get('path'), str(req.get('altitude', '0'))
+        if path not in dict(SINGLE_PATHS):
+            raise BadRequest(f'unknown path: {path!r}')
+        if altitude not in dict(SINGLE_ALTITUDES):
+            raise BadRequest(f'unknown altitude: {altitude!r}')
+        try:
+            runs = int(req.get('runs', 1))
+        except (TypeError, ValueError) as e:
+            raise BadRequest('runs must be a number') from e
+        if not 1 <= runs <= MAX_SINGLE_RUNS:
+            raise BadRequest(f'runs must be 1-{MAX_SINGLE_RUNS}')
+        args = [str(runs), '--paths', path, '--setup', setup, *wave]
+        if altitude != 'all':
+            args += ['--altitude-offsets', altitude]
+        if not sim:  # a fresh Gazebo world for every run
+            args.append('--restart-each-run')
+        alt = {'0': 'level', '-10': 'below', '10': 'above', 'all': 'all altitudes'}[altitude]
+        title = (f'scaled {dict(SINGLE_PATHS)[path]}, {setup}, {alt}, {who}, '
+                 f'{runs} run{"s" if runs > 1 else ""}')
+    argv, _ = scenario_argv({'name': 'compare_paths.sh', 'args': shlex.join(args), 'sim': sim},
+                            backend_dir)
+    return argv, title + (' (--sim)' if sim else ''), yolo
+
+
 def has_weights(models_dir: Path = MODELS_DIR) -> bool:
     """Whether the YOLO detector has weights to load (it takes the newest models/**/*.onnx)."""
     return models_dir.is_dir() and any(models_dir.rglob('*.onnx'))
@@ -681,7 +751,9 @@ class DevGui:
                 'ui_port': self.ui_port,
                 'quick': [{k: q[k] for k in ('id', 'label', 'about', 'yolo')} for q in QUICK_STARTS],
                 'single': {'paths': SINGLE_PATHS, 'setups': SINGLE_SETUPS,
-                           'altitudes': SINGLE_ALTITUDES, 'max_runs': MAX_SINGLE_RUNS}}
+                           'altitudes': SINGLE_ALTITUDES, 'max_runs': MAX_SINGLE_RUNS},
+                'scaled': {'max_hostiles': MAX_HOSTILES, 'max_stagger': MAX_STAGGER_S,
+                           'rviz_drone': SCALED_RVIZ_DRONE}}
 
     def start_job(self, req: dict) -> Job:
         kind = req.get('kind')
@@ -702,17 +774,22 @@ class DevGui:
         elif kind == 'backend':
             argv, title = backend_argv(req, self.backend_dir)
             cwd = self.backend_dir
-            if req.get('command') == 'ui' and 'SWARM_CONFIG' not in os.environ:
-                env = {'SWARM_CONFIG': SURVEILLANCE_CONFIG}
+            if req.get('command') == 'ui':
+                if req.get('config') == 'scaled':  # the scaled scenario's drones
+                    env = {'SWARM_CONFIG': SCALED_CONFIG}
+                elif 'SWARM_CONFIG' not in os.environ:
+                    env = {'SWARM_CONFIG': SURVEILLANCE_CONFIG}
         elif kind == 'scenario':
             argv, title = scenario_argv(req, self.backend_dir)
             cwd = self.backend_dir
-        elif kind in ('quick', 'single'):
+        elif kind in ('quick', 'single', 'scaled'):
             if kind == 'quick':
                 argv, title, _ = quick_argv(req, self.backend_dir, self.models_dir)
-            else:
+            elif kind == 'single':
                 argv, title, _ = single_argv(req, self.backend_dir, self.models_dir)
-            if any(j.kind in ('scenario', 'quick', 'single') and j.running for j in self.jobs.all()):
+            else:
+                argv, title, _ = scaled_argv(req, self.backend_dir, self.models_dir)
+            if any(j.kind in SCENARIO_KINDS and j.running for j in self.jobs.all()):
                 raise BadRequest('a scenario is already running: two would fight over the drones')
             if not req.get('sim'):  # hours: a long job under the Stellar rules
                 book = booking(self.booking_path, getpass.getuser())
@@ -725,9 +802,11 @@ class DevGui:
         else:
             raise BadRequest(f'unknown job kind: {kind!r}')
         job = self.jobs.start(kind, title, argv, cwd, env)
-        if kind == 'single' and req.get('rviz', True) and not req.get('sim'):
+        auto_view = (SINGLE_RVIZ_DRONE if kind == 'single' else
+                     SCALED_RVIZ_DRONE if kind == 'scaled' and req.get('mode') == 'single' else None)
+        if auto_view is not None and req.get('rviz', True) and not req.get('sim'):
             with self._auto_lock:
-                self._auto_views[job.id] = {'drone': SINGLE_RVIZ_DRONE, 'job': None, 'tries': 0}
+                self._auto_views[job.id] = {'drone': auto_view, 'job': None, 'tries': 0}
         self.status.refresh()
         return job
 

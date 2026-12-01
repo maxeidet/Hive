@@ -5,7 +5,7 @@ import pytest
 from test_attack import SimDrone
 
 from swarm_backend.config import AttackConfig, SurveillanceConfig
-from swarm_backend.intercept.attack import DetectionInbox
+from swarm_backend.intercept.attack import AttackAction, DetectionInbox
 from swarm_backend.swarm.base_station import Mode, Order
 from swarm_backend.swarm.patrol import PatrolAction
 
@@ -157,3 +157,47 @@ def test_a_detection_where_another_defender_is_is_friendly():
     assert not patrol.is_friendly((20.0, 5.0, -10.0), now=2.0)  # the hostile, out ahead
     assert not patrol.is_friendly((-6.0, 29.0, 1.0), now=10.0)  # drone 3's position is stale
     assert patrol.status().position == pytest.approx((60.0, 0.0, -20.0))
+
+
+def test_on_an_arc_every_drone_and_its_attack_search_face_the_threat():
+    patrol, drone, *_ = make(slot=0)
+    assert drone.yaw == 0.0
+    assert patrol.attack_config.search_heading_deg == 0.0
+
+
+RING = dict(drone_ids=tuple(range(1, 13)), arc_deg=360.0, arc_radius=150.0)
+
+
+def test_on_the_full_circle_each_drone_faces_straight_out_from_the_base():
+    _, drone, *_ = make(slot=0, **RING)  # -165 deg: south, a little west
+    assert drone.yaw == pytest.approx(math.radians(-165.0))
+    east, drone, _, clock = make(slot=9, **RING)  # +105 deg
+    assert drone.yaw == pytest.approx(math.radians(105.0))
+    # Looking out across its own sector, the gimbal turns only a little from the nose.
+    east.apply(Order(2, Mode.PATROL, sector=(90.0, 120.0), may_start=False))
+    run(east, drone, clock, 2.0)
+    _, yaw = drone.gimbal_aim
+    assert abs(yaw) < 30.0
+
+
+def test_on_the_full_circle_the_attack_searches_outward():
+    made = []
+    clock = [0.0]
+    drone = SimDrone(2, (0.0, 5.0, 0.0))
+    inbox = DetectionInbox()
+
+    def make_attack(guard, attack):
+        made.append(attack)
+        return AttackAction(drone, inbox, attack, lambda: clock[0], guard=guard)
+    patrol = PatrolAction(drone, inbox, AttackConfig(), SurveillanceConfig(**RING), 6,
+                          lambda: clock[0], make_attack=make_attack)
+    patrol.start()
+    patrol.apply(Order(2, Mode.ENGAGE, 'A'))
+    assert made[0].search_heading_deg == pytest.approx(15.0)  # slot 6 sits at +15 deg
+
+
+def test_with_face_outward_an_arc_drone_faces_along_its_slot_too():
+    half = dict(drone_ids=tuple(range(1, 7)), arc_deg=180.0, arc_radius=150.0, face_outward=True)
+    patrol, drone, *_ = make(slot=0, **half)  # -75 deg
+    assert drone.yaw == pytest.approx(math.radians(-75.0))
+    assert patrol.attack_config.search_heading_deg == pytest.approx(-75.0)

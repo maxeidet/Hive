@@ -139,7 +139,7 @@ class Preview:
         self.rate = rate
         self.hostile_id = self.config.target_id
         self.slots = slots(s)  # left to right, as drone_ids
-        self.sectors = sectors(range(len(s.drone_ids)), s.arc_deg)  # degrees off the heading
+        self.sectors = sectors(range(len(s.drone_ids)), s.arc_deg, len(s.drone_ids))  # degrees off the heading
         self.area = update_search_area(SearchArea(0.0, 90.0, 100.0, revision=-1),
                                        {'heading_deg': s.threat_heading_deg,
                                         'width_deg': s.arc_deg,

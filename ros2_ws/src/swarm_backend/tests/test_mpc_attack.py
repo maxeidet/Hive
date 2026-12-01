@@ -32,7 +32,7 @@ def mpc_patrol():
     inbox = DetectionInbox()
     attack = AttackConfig()
 
-    def make(guard):
+    def make(guard, attack):
         return make_attack('mpc', drone, inbox, attack, InterceptConfig(), lambda: clock[0],
                            guard=guard, keep_recent_s=STALE_DETECTION_S)
     patrol = PatrolAction(drone, inbox, attack, SurveillanceConfig(), 1, lambda: clock[0],
