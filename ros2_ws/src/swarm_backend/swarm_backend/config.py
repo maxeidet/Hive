@@ -102,6 +102,9 @@ class AttackConfig:
     the target on two topics (intercept/detection.py); the attack node flies on them."""
     attacker_id: int = 2  # the defender: a gimbal drone
     target_id: int = 0  # the hostile drone (the fake detector looks for this one)
+    # Every hostile drone a scenario may fly (scenarios/scaled.yaml: 13-18, of which a run
+    # flies the first N). Empty: only target_id. When given, target_id must be its first.
+    target_ids: tuple = ()
     guard_altitude: float = 20.0  # metres above the attacker's start point, while searching
     search_heading_deg: float = 0.0  # where the hostile drone comes from, degrees from north
     search_pitch_deg: float = 10.0  # gimbal pitch while searching, degrees above the horizon
@@ -165,6 +168,11 @@ class SwarmConfig:
     attack: AttackConfig = dataclasses.field(default_factory=AttackConfig)
     surveillance: SurveillanceConfig = dataclasses.field(default_factory=SurveillanceConfig)
 
+    @property
+    def hostile_ids(self) -> tuple[int, ...]:
+        """attack.target_ids, or just attack.target_id when the config lists no others."""
+        return self.attack.target_ids or (self.attack.target_id,)
+
     def drone(self, drone_id: int) -> DroneConfig:
         for drone in self.drones:
             if drone.id == drone_id:
@@ -216,7 +224,7 @@ def parse_config(data: dict, num_drones: int | None = None) -> SwarmConfig:
         if len(set(values)) != len(values):
             raise ValueError(f'Drone {field}s must be unique, got {values}')
 
-    return SwarmConfig(
+    config = SwarmConfig(
         rate_hz=float(swarm['rate_hz']),
         takeoff_altitude=float(swarm['takeoff_altitude']),
         position_tolerance=float(swarm['position_tolerance']),
@@ -227,6 +235,11 @@ def parse_config(data: dict, num_drones: int | None = None) -> SwarmConfig:
         attack=_parse_attack(data.get('attack') or {}),
         surveillance=_parse_surveillance(data.get('surveillance') or {}),
     )
+    if config.attack.target_ids:  # checked here: only the whole config knows the defenders
+        both = set(config.attack.target_ids) & set(config.surveillance.drone_ids)
+        if both:
+            raise ValueError(f'attack.target_ids {sorted(both)} are also surveillance.drone_ids')
+    return config
 
 
 def _parse_section(cls, name: str, entry: dict):
@@ -255,9 +268,19 @@ def _parse_attack(entry: dict) -> AttackConfig:
     unknown = set(entry) - set(types)
     if unknown:
         raise ValueError(f'Unknown attack settings: {sorted(unknown)}')
-    config = AttackConfig(**{k: types[k](v) for k, v in entry.items()})
+    values = {k: types[k](v) for k, v in entry.items()}
+    if 'target_ids' in values:
+        values['target_ids'] = tuple(int(v) for v in values['target_ids'])
+    config = AttackConfig(**values)
     if config.attacker_id == config.target_id:
         raise ValueError('attack: attacker_id and target_id must differ')
+    if config.target_ids:
+        if len(set(config.target_ids)) != len(config.target_ids):
+            raise ValueError('attack: target_ids must not repeat')
+        if config.target_ids[0] != config.target_id:
+            raise ValueError('attack: target_id must be the first of target_ids')
+        if config.attacker_id in config.target_ids:
+            raise ValueError('attack: attacker_id is one of target_ids')
     if min(config.max_speed, config.fake_rate_hz, config.max_climb_speed,
            config.max_descent_speed) <= 0:
         raise ValueError('attack: speeds and fake_rate_hz must be positive')
@@ -283,6 +306,8 @@ def _parse_surveillance(entry: dict) -> SurveillanceConfig:
         raise ValueError('surveillance: drone_ids must be a non-empty list without repeats')
     if min(config.arc_deg, config.arc_radius, config.sweep_deg_s, config.status_hz) <= 0:
         raise ValueError('surveillance: arc_deg, arc_radius, sweep_deg_s and status_hz must be positive')
+    if config.arc_deg > 360.0:
+        raise ValueError('surveillance: arc_deg is at most 360 (the whole circle)')
     return config
 
 
