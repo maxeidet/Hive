@@ -93,3 +93,4 @@ def test_drones_face_the_threat_on_an_arc_and_straight_out_on_the_circle():
     from swarm_backend.swarm.arc import facing_deg
     assert facing_deg(10.0, -30.0, 90.0) == 10.0
     assert facing_deg(10.0, -165.0, 360.0) == -155.0
+    assert facing_deg(10.0, -30.0, 90.0, outward=True) == -20.0  # surveillance.face_outward

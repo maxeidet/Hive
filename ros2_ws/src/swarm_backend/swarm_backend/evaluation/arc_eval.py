@@ -115,20 +115,21 @@ class WaveHostile:
     scenario: Scenario
     designated: int
     delay: float  # seconds after the first one
-    bearing_deg: float  # where it starts, degrees from the threat heading (-180..180)
+    bearing_deg: float  # where it starts, degrees from the threat heading (on the arc)
 
 
-def wave_bearing_deg(seed: int, k: int) -> float:
+def wave_bearing_deg(seed: int, k: int, arc_deg: float = 360.0) -> float:
     """The start bearing of hostile `k` (0, 1, ...) of wave `seed`, degrees from the threat
-    heading, anywhere on the circle. Its own random stream: hostile k starts at the same
-    bearing for a seed whatever the number of hostiles, altitude, path or speed."""
-    return random.Random(f'wave-{seed}-{k}').uniform(-180.0, 180.0)
+    heading, anywhere on the arc (+-arc_deg/2; the whole circle at 360). Its own random
+    stream: hostile k starts at the same bearing for a seed whatever the number of
+    hostiles, altitude, path or speed."""
+    return random.Random(f'wave-{seed}-{k}').uniform(-180.0, 180.0) * min(arc_deg, 360.0) / 360.0
 
 
 def make_wave(seed: int, hostiles: int, speed: float, config: InterceptConfig,
               surveillance: SurveillanceConfig, altitude: float | None = None,
               stagger: float = 0.0, approach_m: float = APPROACH_M) -> list[WaveHostile]:
-    """`hostiles` drones at the base from seeded random bearings on the whole circle
+    """`hostiles` drones at the base from seeded random bearings anywhere on the arc
     (wave_bearing_deg; no spacing between them), each straight in like the sector start of
     make_intercept_scenario: from detect_range + the ring's radius + approach_m out, at
     `speed`. Hostile k sets off k x `stagger` seconds after the first. `altitude` (m)
@@ -145,7 +146,7 @@ def make_wave(seed: int, hostiles: int, speed: float, config: InterceptConfig,
     heading = surveillance.threat_heading_deg
     out = []
     for k in range(hostiles):
-        phi = wave_bearing_deg(seed, k)
+        phi = wave_bearing_deg(seed, k, surveillance.arc_deg)
         if altitude is None:
             draw = random.Random(f'wave-altitude-{seed}-{k}')
             z = -draw.uniform(config.hostile_altitude_min, config.hostile_altitude_max)

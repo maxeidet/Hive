@@ -102,7 +102,7 @@ class AttackConfig:
     the target on two topics (intercept/detection.py); the attack node flies on them."""
     attacker_id: int = 2  # the defender: a gimbal drone
     target_id: int = 0  # the hostile drone (the fake detector looks for this one)
-    # Every hostile drone a scenario may fly (scenarios/scaled.yaml: 13-18, of which a run
+    # Every hostile drone a scenario may fly (scenarios/scaled.yaml: 7-12, of which a run
     # flies the first N). Empty: only target_id. When given, target_id must be its first.
     target_ids: tuple = ()
     guard_altitude: float = 20.0  # metres above the attacker's start point, while searching
@@ -154,6 +154,9 @@ class SurveillanceConfig:
     track_expiry_s: float = 5.0  # a target not sighted for this long gets a new id
     status_hz: float = 2.0
     status_timeout_s: float = 5.0  # a defender silent this long is counted as lost
+    # Each defender faces straight out from the base along its slot (nose and lost-target
+    # search) instead of the threat heading; always so on the full circle (arc.facing_deg).
+    face_outward: bool = False
 
 
 @dataclass(frozen=True)

@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from swarm_backend.swarm.formation import Point
 
 DEFAULT_ARC_DEG = 90.0
-FULL_CIRCLE_DEG = 360.0  # an arc this wide is the whole circle (scenarios/scaled.yaml)
+FULL_CIRCLE_DEG = 360.0  # an arc this wide is the whole circle
 
 
 def is_full_circle(arc_deg: float) -> bool:
@@ -75,12 +75,15 @@ def sectors(slots: Sequence[int], arc_deg: float = DEFAULT_ARC_DEG,
             for k, slot in enumerate(ordered)}
 
 
-def facing_deg(threat_heading_deg: float, slot_angle: float, arc_deg: float) -> float:
+def facing_deg(threat_heading_deg: float, slot_angle: float, arc_deg: float,
+               outward: bool = False) -> float:
     """Which way (degrees from north) a defender holds its nose, and so where its attack
-    searches. On an arc every drone faces the threat heading; on the full circle each faces
-    straight out from the base, along its own slot, so the gimbal only turns across its
-    sector instead of up to 180 degrees round to look behind the drone."""
-    return threat_heading_deg + (slot_angle if is_full_circle(arc_deg) else 0.0)
+    searches. By default every drone faces the threat heading. `outward` (and always on
+    the full circle) each faces straight out from the base, along its own slot, so the
+    gimbal only turns across its sector instead of far round from the nose (up to 180
+    degrees, behind the drone, on the circle)."""
+    out = outward or is_full_circle(arc_deg)
+    return threat_heading_deg + (slot_angle if out else 0.0)
 
 
 def aim_bearing_deg(drone: Point, base: tuple[float, float], heading: float, phi_deg: float,

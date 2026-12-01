@@ -44,13 +44,14 @@ class PatrolAction:
         `make_attack(guard, attack_config)` gives a fresh attack for each engagement
         (default the baseline's AttackAction; intercept/mpc_attack.make_attack for the
         MPC). The attack_config it gets is this drone's: on the full circle its
-        search_heading_deg is the drone's own outward direction (arc.facing_deg)."""
+        search_heading_deg is the drone's own outward direction (arc.facing_deg), with
+        surveillance.face_outward or on the full circle."""
         n = len(config.drone_ids)
         self.slot_angle = slot_angles(n, config.arc_deg)[slot]
         self.heading = math.radians(config.threat_heading_deg)
         # Where the nose points at the slot and where a lost attack searches.
         self.facing = math.radians(facing_deg(config.threat_heading_deg, self.slot_angle,
-                                              config.arc_deg))
+                                              config.arc_deg, config.face_outward))
         if self.facing != self.heading:
             attack_config = dataclasses.replace(attack_config,
                                                 search_heading_deg=math.degrees(self.facing))

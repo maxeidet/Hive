@@ -194,3 +194,10 @@ def test_on_the_full_circle_the_attack_searches_outward():
     patrol.start()
     patrol.apply(Order(2, Mode.ENGAGE, 'A'))
     assert made[0].search_heading_deg == pytest.approx(15.0)  # slot 6 sits at +15 deg
+
+
+def test_with_face_outward_an_arc_drone_faces_along_its_slot_too():
+    half = dict(drone_ids=tuple(range(1, 7)), arc_deg=180.0, arc_radius=150.0, face_outward=True)
+    patrol, drone, *_ = make(slot=0, **half)  # -75 deg
+    assert drone.yaw == pytest.approx(math.radians(-75.0))
+    assert patrol.attack_config.search_heading_deg == pytest.approx(-75.0)
