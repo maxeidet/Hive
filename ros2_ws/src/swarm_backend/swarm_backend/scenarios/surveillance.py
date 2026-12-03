@@ -67,6 +67,7 @@ class Options:
     detect_args: tuple[str, ...] = ()  # more detect/live.py options, e.g. ('--detector', 'yolo')
     guidance: str = 'pursuit'  # the defenders' attack: pursuit (the baseline) or mpc
     hostiles: int = 1  # how many of attack.target_ids the world flies (the first N)
+    truth_log: str | None = None  # folder: each real detector logs against the truth there
 
     def __post_init__(self):
         if self.hostiles < 1:
@@ -267,6 +268,11 @@ class SurveillanceWorld:
         self.wait_until(lambda: self.clock() - start >= seconds, SETUP_TIMEOUT_S,
                         f'{seconds} s of simulation time')
 
+    def hold_fire(self, on: bool) -> None:
+        """Every defender sweeps but does not report or attack what it sees (PatrolAction.hold)."""
+        for p in self.patrols.values():
+            p.patrol.hold = on
+
     def alive(self) -> list[int]:
         """Defenders the base station still counts."""
         return [i for i in self.ids if self.station.station.drones[i].mode is not Mode.LOST]
@@ -390,6 +396,10 @@ class SurveillanceWorld:
                              f'each must be one of {list(self.hostile_ids)}, once')
         first = legs[0].hostile_id
         self.read_records()  # skip what came before this run
+        # Until the run starts the hostile drones climb to their start points and hover
+        # there, which a detector that sees far (YOLO) can see. An attack on one then would
+        # keep that defender off patrol, and wait_patrol, with the hostiles, waiting.
+        self.hold_fire(True)
         self.place_hostiles([(leg.hostile_id, leg.points[0], leg.points[1], leg.speed)
                              for leg in legs])  # facing along its first leg
         self.wait_patrol()
@@ -413,6 +423,7 @@ class SurveillanceWorld:
         self.referees = {h: r.judges for h, r in runs.items()}
         flying = [leg.hostile_id for leg in legs]  # not hit and not at the goal yet
         waiting = list(legs)  # not set off yet
+        self.hold_fire(False)  # the wave starts: from here every hostile may be attacked
         t0 = flight.t0 = self.clock()
         try:
             while True:
