@@ -18,6 +18,12 @@ Everything not changed here keeps the default, 0xffff (every bit):
 Friendly & hostile = 0: they pass through each other. Either & 0xffff (the ground, trees,
 tents, birds) != 0: they collide. Friendlies still collide with each other.
 
+Also x500_gimbal_cam20 (scenarios/scaled.yaml's defenders): x500_gimbal with its camera
+rendering 20 images a second instead of 30, which is all the detectors take (detect/live.py
+--rate 20). A dozen cameras made Gazebo crawl; this drops the third of the images nobody
+used. Its gimbal (gimbal_cam20) is the friendly gimbal above; its PX4 airframe is
+x500_gimbal's (worlds/models/x500_gimbal_cam20/airframe).
+
 Generated from the models installed in the image, so it follows PX4's x500 if that
 changes. Running it again gives the same result.
 """
@@ -32,6 +38,9 @@ HOSTILE_BITMASK = 2
 FRIENDLY_MODELS = ('x500_base', 'gimbal')  # every defender model includes these
 HOSTILE = 'x500_hostile'
 HOSTILE_BASE = 'x500_hostile_base'
+CAMERA_RATE_HZ = 20  # the cam20 models' camera
+GIMBAL_CAM20 = 'gimbal_cam20'
+X500_GIMBAL_CAM20 = 'x500_gimbal_cam20'
 
 
 def set_bitmask(sdf_text: str, bitmask: int) -> tuple[str, int]:
@@ -78,6 +87,31 @@ def copy_model(models: Path, source: str, target: str) -> Path:
     return dest
 
 
+def with_camera_rate(sdf_text: str, model: str, rate_hz: float) -> str:
+    """The gimbal model renamed `model`, its camera sensor's update_rate set to rate_hz."""
+    root = ET.fromstring(sdf_text)
+    root.find('model').set('name', model)
+    cameras = [s for s in root.iter('sensor') if s.get('type') == 'camera']
+    if not cameras:
+        raise ValueError('the gimbal model has no camera sensor')
+    for sensor in cameras:
+        rate = sensor.find('update_rate')
+        if rate is None:
+            rate = ET.SubElement(sensor, 'update_rate')
+        rate.text = f'{rate_hz:g}'
+    return ET.tostring(root, encoding='unicode')
+
+
+def with_gimbal(sdf_text: str, model: str, gimbal: str) -> str:
+    """x500_gimbal renamed `model`, including model://gimbal as `gimbal` instead."""
+    root = ET.fromstring(sdf_text)
+    root.find('model').set('name', model)
+    for uri in root.iter('uri'):
+        if uri.text and uri.text.strip() == 'model://gimbal':
+            uri.text = f'model://{gimbal}'
+    return ET.tostring(root, encoding='unicode')
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print(__doc__.split('\n\n')[1])
@@ -95,6 +129,14 @@ def main(argv: list[str]) -> int:
     hostile = copy_model(models, 'x500', HOSTILE) / 'model.sdf'
     hostile.write_text(rename_model(hostile.read_text(), 'x500', HOSTILE))
     print(f'{HOSTILE}: x500 with {n} collisions in the hostile group ({HOSTILE_BITMASK})')
+
+    # After the friendly bitmask, so the copy is friendly too. Its meshes stay
+    # model://gimbal/meshes/..., the original's.
+    gimbal = copy_model(models, 'gimbal', GIMBAL_CAM20) / 'model.sdf'
+    gimbal.write_text(with_camera_rate(gimbal.read_text(), GIMBAL_CAM20, CAMERA_RATE_HZ))
+    drone = copy_model(models, 'x500_gimbal', X500_GIMBAL_CAM20) / 'model.sdf'
+    drone.write_text(with_gimbal(drone.read_text(), X500_GIMBAL_CAM20, GIMBAL_CAM20))
+    print(f'{X500_GIMBAL_CAM20}: x500_gimbal with its camera at {CAMERA_RATE_HZ} Hz')
     return 0
 
 

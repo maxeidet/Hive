@@ -10,6 +10,7 @@ PKG = Path(__file__).resolve().parents[2]  # ros2_ws/src/swarm_backend (the sour
 REPO = PKG.parents[2]  # /workspace in the container
 SWARM_CONFIG = 'config/swarm.yaml'
 SURVEILLANCE_CONFIG = 'scenarios/surveillance.yaml'
+SCALED_CONFIG = 'scenarios/scaled.yaml'  # a half circle, several hostiles
 # Exit code for "restart Gazebo and run me again": scenarios/baseline_eval.sh does, and the
 # scenario then goes on with the runs that are not saved yet.
 EXIT_RESTART = 75

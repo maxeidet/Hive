@@ -16,6 +16,10 @@
 #                                restarted at those points by the scenario.
 #   scenarios/baseline_eval.sh intercept --restart-each-run ...   restart Gazebo (and every
 #                                drone) between runs, so each run starts from a fresh world
+#   scenarios/baseline_eval.sh intercept --hostiles 4 [--stagger 5] ...   the scaled scenario:
+#                                scenarios/scaled.yaml (six defenders on a half circle),
+#                                waves of N hostile drones; only the first N hostiles are
+#                                started. The defenders already start below their slots.
 #
 # A defender that crashes is not respawned: after the run is saved, Gazebo is restarted with
 # every drone fresh and the batch goes on (the scenario's --restart-on-crash, exit code 75).
@@ -49,6 +53,19 @@ for arg in "$@"; do
 done
 set -- "${args[@]}"
 
+# --hostiles N: the scaled scenario (its config; the scenario gets --hostiles too).
+HOSTILES=""
+for i in "${!args[@]}"; do
+  case "${args[$i]}" in
+    --hostiles) HOSTILES=${args[$((i + 1))]:-} ;;
+    --hostiles=*) HOSTILES=${args[$i]#--hostiles=} ;;
+  esac
+done
+if [ -n "$HOSTILES" ]; then
+  export SWARM_CONFIG=/workspace/ros2_ws/src/swarm_backend/scenarios/scaled.yaml
+  AT_SLOTS=0  # scaled.yaml's defenders start below their slots already
+fi
+
 # Only flying in Gazebo needs the drones.
 flies_in_gazebo=1
 if [ "$1" = summary ]; then flies_in_gazebo=0; fi
@@ -66,6 +83,12 @@ if [ "$AT_SLOTS" = 1 ]; then
 fi
 
 prepare_drones() {
+  if [ -n "$HOSTILES" ]; then
+    IFS='|' read -r count ids defenders <<< "$(needed_drones "$HOSTILES")"
+    "$BACKEND" spawn $count
+    wait_for_drones "$ids" "$defenders"
+    return
+  fi
   "$BACKEND" spawn
   defenders=$(surveillance_defenders)
   wait_for_drones "$defenders $(surveillance_hostile)" "$defenders"

@@ -14,11 +14,18 @@ from dataclasses import dataclass
 GIMBAL_HFOV = 2.0
 GIMBAL_SIZE = (1280, 720)
 TARGET_SIZE_M = 0.5  # x500 frame across, what range_from_width assumes (true sizes, simulated frames)
-# What a detector's box sees: distance * sqrt(width * height) / f, fitted on gendata (training/
-# fit_range.py, fit b06-b13, tested b14 b15; same for drones and birds, which fit 0.81 m each):
-# median distance error 39 % against 59 % for 0.5 m on the longer side. Thin parts (arms, wings)
-# vanish with distance, so the box sees more than the 0.5 m frame.
-BOX_SIZE_M = 0.8
+# What a detector's box sees: distance * sqrt(width * height) / f. Fitted on YOLO's boxes of
+# the hostile in Gazebo against the truth (detect/truth_log.py; 24 Nov, three straight runs,
+# hostile 10 m below, level and 10 m above, 497 boxes): 0.48 m, median distance error 12 %
+# under 80 m (it was 0.8 m, fitted on gendata with training/fit_range.py, which in these runs
+# made every distance 55-110 % too long). Past about 80 m the boxes are a few pixels and
+# any size is off by 25-40 %.
+BOX_SIZE_M = 0.48
+# The same for our own drones (x500_gimbal), which only the friendly check measures: their
+# boxes cover more, 0.77 m at 20-40 m and 0.8 m at 60-90 m (truth logs of a straight run, 25
+# Nov, 768 boxes). With BOX_SIZE_M a neighbour on the arc (~77 m) came out 45-60 % too near,
+# failed the check's range test, and was attacked.
+FRIENDLY_BOX_SIZE_M = 0.8
 
 Vector3 = tuple[float, float, float]
 
@@ -63,6 +70,12 @@ class CameraModel:
     def range_from_detection(self, detector: str, width: float, height: float) -> float:
         px, size = self.box_scale(detector, width, height)
         return self.range_from_width(px, size)
+
+    def friendly_range(self, detector: str, width: float, height: float) -> float:
+        """The distance a box would be at if it were one of our own drones: as
+        range_from_detection, with FRIENDLY_BOX_SIZE_M (the baseline keeps its rule)."""
+        px, size = self.box_scale(detector, width, height)
+        return self.range_from_width(px, size if detector == 'baseline' else FRIENDLY_BOX_SIZE_M)
 
     def width_at(self, distance: float, size: float = TARGET_SIZE_M) -> float:
         """Pixels across of an object `size` metres across at `distance` metres."""

@@ -1,0 +1,126 @@
+# Scaled scenario: a half circle in front of the base (180 degrees, facing north) instead of
+# surveillance.yaml's 90 degree arc. Drones 1-6 are gimbal defenders, one every 30 degrees
+# on a 150 m ring (the same sector width as surveillance.yaml's three on 90 degrees), each
+# facing straight out from the base. Drones 7-12 are hostile drones; a run flies the first
+# N of them (1-6, chosen in the dev GUI or with --hostiles) at the base from seeded random
+# bearings anywhere on the half circle. Drone 0 (started by docker/start-stellar.sh or
+# start-dev.sh) only stays parked at the base, as in surveillance.yaml.
+#
+# A half and not the whole circle: twelve defenders' cameras and detectors made Gazebo run
+# at a tenth of real time. The code still flies the whole circle (arc_deg 360, twelve
+# defenders) for whoever has the computer for it.
+#
+# Everything else (the base station's rules, the attack limits, the intercept: and detect:
+# sections) is surveillance.yaml's, so the two compare directly: only the number of drones,
+# the arc and face_outward change. Same format as config/swarm.yaml (see the comments there).
+
+swarm:
+  rate_hz: 10.0
+  takeoff_altitude: 5.0
+  position_tolerance: 0.3
+  formation_spacing: 4.0
+
+# Spawn poses are Gazebo ENU (x east, y north). Twelve drones do not fit in the 7 m circle
+# of hive_base that is free of camp objects, so the defenders always start on the ground
+# right below their slots on the ring (what at_slots.py makes for surveillance.yaml; a test
+# checks these match evaluation/arc_eval.slots). hive_base's trees stop 120 m from the base,
+# so every slot is at least 30 m from a tree. The slot angle is from north, positive to the
+# east.
+#
+# The defenders are gz_x500_gimbal_cam20: gz_x500_gimbal with its camera rendering 20
+# images a second instead of 30, the rate the detectors take (docker/drone_collisions.py);
+# the extra third was never used.
+drones:
+  - id: 0
+    spawn_pose: [0.0, 0.0, 0.0]
+
+  - id: 1
+    spawn_pose: [-144.889, 38.823, 0.0]     # -75 deg
+    model: gz_x500_gimbal_cam20
+  - id: 2
+    spawn_pose: [-106.066, 106.066, 0.0]    # -45 deg
+    model: gz_x500_gimbal_cam20
+  - id: 3
+    spawn_pose: [-38.823, 144.889, 0.0]     # -15 deg
+    model: gz_x500_gimbal_cam20
+  - id: 4
+    spawn_pose: [38.823, 144.889, 0.0]      # +15 deg
+    model: gz_x500_gimbal_cam20
+  - id: 5
+    spawn_pose: [106.066, 106.066, 0.0]     # +45 deg
+    model: gz_x500_gimbal_cam20
+  - id: 6
+    spawn_pose: [144.889, 38.823, 0.0]      # +75 deg
+    model: gz_x500_gimbal_cam20
+
+  # The hostile drones, parked in the camp on a 5 m ring around drone 0 (5 m apart) between
+  # runs; each run moves the ones it flies to their start points. Not out on or beyond the
+  # ring: the defenders' cameras look outward and would see them parked there.
+  - id: 7
+    spawn_pose: [2.5, 4.33, 0.0]
+    model: gz_x500_hostile    # an x500 that friendly drones pass through (docker/drone_collisions.py)
+  - id: 8
+    spawn_pose: [5.0, 0.0, 0.0]
+    model: gz_x500_hostile
+  - id: 9
+    spawn_pose: [2.5, -4.33, 0.0]
+    model: gz_x500_hostile
+  - id: 10
+    spawn_pose: [-2.5, -4.33, 0.0]
+    model: gz_x500_hostile
+  - id: 11
+    spawn_pose: [-5.0, 0.0, 0.0]
+    model: gz_x500_hostile
+  - id: 12
+    spawn_pose: [-2.5, 4.33, 0.0]
+    model: gz_x500_hostile
+
+# As surveillance.yaml. target_ids lists every hostile; a run with N hostiles flies the
+# first N. target_id (the first) is what the single-hostile tools use.
+attack:
+  attacker_id: 1            # only used by the fake detector's default; patrol sets its own
+  target_id: 7
+  target_ids: [7, 8, 9, 10, 11, 12]
+  guard_altitude: 30.0      # not used by the patrol (it guards its slot); must be >= min_altitude
+  search_pitch_deg: 10.0
+  max_speed: 6.0            # m/s, our defenders' attack (= intercept.interceptor_max_speed)
+  min_altitude: 25.0        # m; hive_base's trees are up to 20 m
+
+# Surveillance plan: hive-vault/surveillance/Base surveillance plan.md. Only drone_ids,
+# arc_deg and face_outward differ from surveillance.yaml.
+surveillance:
+  drone_ids: [1, 2, 3, 4, 5, 6]  # slot order, left to right: -75 .. +75 deg
+  base_position: [0.0, 0.0] # world NED x, y
+  threat_heading_deg: 0.0   # the threat comes from the north half
+  arc_deg: 180.0            # 6 sectors of 30 degrees
+  face_outward: true        # each defender's nose (and lost-target search) along its slot:
+                            # the outer ones sit 75 deg from north
+  arc_radius: 150.0         # m; outside the goal radius (100 m) and hive_base's forest (120 m)
+  altitude: 40.0            # m above each defender's start point
+  aim_beyond_arc: 30.0
+  sweep_deg_s: 30.0
+  leash_m: 400.0
+  close_radius_m: 100.0
+  reserve: 1                # the base station's rules are kept as they are (one in reserve
+                            # for the whole half circle), to see how they scale
+  resweep_delay_s: 10.0
+  confirmed_hits: 10
+  contact_m: 3.0
+  gate_m: 15.0
+  track_expiry_s: 5.0
+  status_hz: 2.0
+  status_timeout_s: 5.0
+
+# As surveillance.yaml: the planning report's values, the hostiles at the defenders' altitude,
+# the hostiles at 4 m/s and our defenders attacking at 6 m/s.
+intercept:
+  hostile_altitude_min: 40.0
+  hostile_altitude_max: 40.0
+  interceptor_max_speed: 6.0  # m/s: our defenders (baseline_eval, the schedules)
+  eval_speeds: [4.0]          # m/s: the hostile drones, when --speeds is not given
+
+detect:
+  match_radius_px: 25.0
+  hostile_altitude_min: 40.0
+  hostile_altitude_max: 40.0
+  body_mask: false

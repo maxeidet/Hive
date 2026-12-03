@@ -46,3 +46,36 @@ def test_shipped_config_parses():
     from swarm_backend.config import load_config
     config = load_config(Path(__file__).parent.parent / 'config' / 'swarm.yaml')
     assert [d.id for d in config.drones] == [0, 1, 2]
+
+
+def with_attack(attack, defenders=(1,)):
+    return {'drones': [{'id': i} for i in range(6)],
+            'attack': attack, 'surveillance': {'drone_ids': list(defenders)}}
+
+
+def test_target_ids_default_to_target_id_alone():
+    config = parse_config(with_attack({'attacker_id': 1, 'target_id': 4}))
+    assert config.attack.target_ids == ()
+    assert config.hostile_ids == (4,)
+
+
+def test_target_ids_list_every_hostile():
+    config = parse_config(with_attack({'attacker_id': 1, 'target_id': 3, 'target_ids': [3, 4, 5]}))
+    assert config.attack.target_ids == (3, 4, 5)
+    assert config.hostile_ids == (3, 4, 5)
+
+
+@pytest.mark.parametrize('attack', [
+    {'attacker_id': 1, 'target_id': 3, 'target_ids': [3, 3]},     # repeated
+    {'attacker_id': 1, 'target_id': 4, 'target_ids': [3, 4]},     # target_id not first
+    {'attacker_id': 3, 'target_id': 2, 'target_ids': [2, 3]},     # the attacker is a hostile
+])
+def test_bad_target_ids_are_rejected(attack):
+    with pytest.raises(ValueError):
+        parse_config(with_attack(attack))
+
+
+def test_a_hostile_cannot_also_be_a_defender():
+    with pytest.raises(ValueError, match='surveillance.drone_ids'):
+        parse_config(with_attack({'attacker_id': 1, 'target_id': 3, 'target_ids': [3, 4]},
+                                 defenders=(1, 2, 4)))
