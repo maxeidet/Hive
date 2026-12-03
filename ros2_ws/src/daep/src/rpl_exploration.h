@@ -1,6 +1,7 @@
 #ifndef RPL_EXPLORATION_H
 #define RPL_EXPLORATION_H
 
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -62,6 +63,8 @@ private:
   bool new_plan;
 
   int iteration_limit; // for debug
+  std::atomic<bool> aep_failed{false}; // the planner gave no plan; ask again
+  int coverage_min_iterations; // the threshold does not stop it before this many iterations
   double coverage_threshold; // percent; stop when coverage reaches it, 0 = off
   int coverage_stall_rounds; // stop when coverage grew less than coverage_stall_gain
   double coverage_stall_gain; // percentage points over this many rounds; 0 rounds = off

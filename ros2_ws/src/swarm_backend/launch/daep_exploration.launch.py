@@ -22,12 +22,16 @@ camera, and when the exploration stops, are in px4_exploration.yaml in the DAEP 
 Run it from ros2_ws: rpl_exploration writes its logs (coverage.csv, ...) and save_map the
 map to ./data, overwriting the last run.
 """
+import math
+
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+
+from swarm_backend.mapping import DEFAULT_RESOLUTION
 
 
 def box_around(center: str, radius: str, z_min: float, z_max: float) -> dict:
@@ -41,6 +45,24 @@ def box_around(center: str, radius: str, z_min: float, z_max: float) -> dict:
             'boundary/max': [x + rx, y + ry, z_max]}
 
 
+# A sensor that sees all around has a huge view, and DAEP's gain limits are shares of it: the
+# yaml's shares would then be thousands of m3, and DAEP would stop with most of an area unseen.
+# So the limits in m3 are about those of the depth camera (5 % and 20 % of its 2400 m3).
+ALL_AROUND_HFOV, ALL_AROUND_VFOV = 360.0, 90.0  # DAEP's vertical view is symmetric around level
+STOP_GAIN_M3, FRONTIER_GAIN_M3 = 60.0, 150.0
+
+
+def all_around_overrides(view_range: float) -> dict:
+    view_m3 = (view_range ** 3 / 3 * math.radians(ALL_AROUND_HFOV)
+               * 2 * math.sin(math.radians(ALL_AROUND_VFOV / 2)))
+    return {'camera/horizontal_fov': ALL_AROUND_HFOV, 'camera/vertical_fov': ALL_AROUND_VFOV,
+            'zero_gain_ratio': STOP_GAIN_M3 / view_m3,
+            'add_to_frontier_ratio': FRONTIER_GAIN_M3 / view_m3,
+            'reeval_ratio': FRONTIER_GAIN_M3 / view_m3,
+            'coverage_threshold': 35.0, 'coverage_min_iterations': 15,
+            'coverage_stall_rounds': 20}
+
+
 def nodes(context):
     arg = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     ns, drone_id, map_ns = arg('ns'), arg('drone_id'), arg('map_ns')
@@ -51,28 +73,44 @@ def nodes(context):
     box = box_around(center, arg('radius'), float(arg('z_min')),
                      float(arg('z_max'))) if center else {}
     # DAEP counts what a viewpoint would see out to aep/gain/r_max; give it the range the map
-    # is built with, so it neither over- nor underrates far viewpoints.
-    overrides = {**box, 'aep/gain/r_max': float(arg('map_range'))}
-    bridge_args = ['--id', drone_id, '--alt', arg('alt')]
+    # is built with, so it neither over- nor underrates far viewpoints. The same goes for the
+    # size of the map's voxels.
+    resolution = float(arg('map_resolution'))
+    overrides = {**box, 'aep/gain/r_max': float(arg('map_range')),
+                 'resolution': resolution, 'raycast/dr': resolution}
+    bridge_args = ['--id', drone_id, '--alt', arg('alt'), '--lead', arg('lead')]
+    if arg('all_around') == 'true':
+        # A lidar that sees all around (x500_lidar_360): no turning, and wait at each goal for a
+        # steady scan. The lidar sees 60 deg up and further down than ALL_AROUND_VFOV.
+        overrides |= all_around_overrides(float(arg('map_range')))
+        bridge_args += ['--hold-yaw', '--gimbal-down', '--settle', '0.8']
     if center:
         bridge_args += ['--start', *center.split(',')]
 
-    def daep_node(executable, extra_params=(), remappings=()):
+    map_box = [f'{v:g}' for v in (*box['boundary/min'], *box['boundary/max'])] if box else []
+
+    def daep_node(executable, extra_params=(), remappings=(), max_gb=None):
         # The overrides come last, so they replace the yaml file's box and gain range.
         return Node(package='daep', executable=executable, namespace=ns, output='screen',
                     emulate_tty=True, parameters=[param_file, *extra_params, overrides],
-                    remappings=list(remappings))
+                    remappings=list(remappings),
+                    # Memory limit: past it the node stops instead of filling the machine.
+                    prefix=f'prlimit --as={int(max_gb * 1e9)}' if max_gb else None,
+                    # Each of a node's many threads would otherwise keep the memory of an old
+                    # map: 3.4 GB instead of 0.3 GB in a test with a 1.5M node map.
+                    additional_env={'MALLOC_ARENA_MAX': '2'})
 
     return [
         ExecuteProcess(
             cmd=['python3', '-m', 'swarm_backend.mapping', '--id', drone_id, '--ns', map_ns,
-                 '--max-range', arg('map_range')],
+                 '--max-range', arg('map_range'), '--resolution', arg('map_resolution'),
+                 *(['--box', *map_box] if map_box else [])],
             output='screen', condition=IfCondition(arg('mapping'))),
         daep_node('pig.py', extra_params=[[config, '/pig_config.yaml']]),
         daep_node('dfm.py', extra_params=[[config, '/dfm_config.yaml']]),
-        daep_node('aeplanner_node', remappings=octomap),
-        daep_node('rrt', remappings=octomap),
-        daep_node('coverage_evaluation', remappings=octomap),
+        daep_node('aeplanner_node', remappings=octomap, max_gb=20),
+        daep_node('rrt', remappings=octomap, max_gb=20),
+        daep_node('coverage_evaluation', remappings=octomap, max_gb=20),
         daep_node('rpl_exploration'),
         # On Ctrl-C the bridge flies the drone back to where it took off and lands it, so it
         # gets time for that before launch kills it (Gazebo may run slower than real time).
@@ -91,6 +129,13 @@ def generate_launch_description():
         DeclareLaunchArgument('drone_id', default_value='0', description='PX4 instance number'),
         DeclareLaunchArgument('alt', default_value='2.0',
                               description='take-off altitude in metres, where DAEP starts'),
+        DeclareLaunchArgument('lead', default_value='2.0',
+                              description='how far ahead of the drone its setpoint runs, metres; '
+                                          'about its speed in m/s'),
+        DeclareLaunchArgument('all_around', default_value='false',
+                              description='true for a drone whose sensor sees all around '
+                                          '(gz_x500_lidar_360): DAEP does not make it turn, '
+                                          'and its gimbal camera points down'),
         DeclareLaunchArgument('center', default_value='',
                               description='x,y (ENU) of the area to explore; empty = the yaml box'),
         DeclareLaunchArgument('radius', default_value='6.0',
@@ -107,5 +152,8 @@ def generate_launch_description():
                               description='how far from the sensor points go into the map, metres '
                                           '(the depth camera sees 19.1 m); DAEP counts what it '
                                           'would see out to the same range'),
+        DeclareLaunchArgument('map_resolution', default_value=str(DEFAULT_RESOLUTION),
+                              description='voxel size of the map and of DAEP, metres; with '
+                                          'mapping:=false it must be what `map` runs with'),
         OpaqueFunction(function=nodes),
     ])

@@ -1,3 +1,5 @@
+#include <chrono>
+#include <thread>
 #include "aeplanner.h"
 #include <cstring> // Lägg till denna rad för strlen
 
@@ -1556,7 +1558,10 @@ RRTNode* AEPlanner::chooseParent(RRTNode* node, double l)
                                      node->state_[2], l + 0.5); // FIXME why +0.5? We have 0.5 location tolerance I assume?
 
   if (kd_res_size(nearest) <= 0)
+  {
+    kd_res_free(nearest);  // it was lost here, on nearly every try
     nearest = kd_nearest3(kd_tree_, node->state_[0], node->state_[1], node->state_[2]);
+  }
   if (kd_res_size(nearest) <= 0)
   {
     kd_res_free(nearest);
@@ -1584,6 +1589,20 @@ RRTNode* AEPlanner::chooseParent(RRTNode* node, double l)
   return best_node;
 }
 
+
+// A try is cheap (a lookup), except for the collision check of one in known space.
+static const int MAX_SAMPLE_TRIES = 100000;
+// How long to keep trying with newer maps when there is no free spot around the drone.
+static const double NO_SPOT_WAIT_S = 60.0;
+
+bool AEPlanner::waitForMaps(int maps, double seconds)
+{
+  int wanted = map_count_ + maps;
+  auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  while (rclcpp::ok() && map_count_ < wanted && std::chrono::steady_clock::now() < end)
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  return map_count_ >= wanted;
+}
 
 void AEPlanner::expandRRT(std::vector<std::tuple<std::vector<double>, std::vector<double>, std::vector<double>>> trajectories, 
                           std::vector<std::vector<std::tuple<double, double, double, Eigen::MatrixXd>>> covarianceEllipses)
@@ -1650,8 +1669,19 @@ void AEPlanner::expandRRT(std::vector<std::tuple<std::vector<double>, std::vecto
       // (3) the path between the new node and it's parent does not contain any
       // obstacles
 
+      int tries = 0;
+      bool gave_up = false;
       do
         {
+          // Without this it would look for a free spot for ever when there is none.
+          if (++tries > MAX_SAMPLE_TRIES)
+          {
+            gave_up = true;
+            break;
+          }
+          RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                               "Searching: %d samples, %d valid, %d tries for this one",
+                               N_sampled_nodes, N_valid, tries);
           Eigen::Vector4d offset = sampleNewPoint(params_.max_sampling_radius);
           
           if(params_.debug_text)
@@ -1743,6 +1773,13 @@ void AEPlanner::expandRRT(std::vector<std::tuple<std::vector<double>, std::vecto
 
 
         } while (!isInside or collisionBetweenNodes);
+
+      if (gave_up)
+      {
+        RCLCPP_WARN(this->get_logger(), "Found no free spot in %d tries (%d valid so far)", MAX_SAMPLE_TRIES, N_valid);
+        delete new_node;
+        break;
+      }
 
       estimated_yaw = get_nn_yaw(new_node->state_[0], new_node->state_[1], new_node->state_[2]);
       new_node->state_[3] = estimated_yaw;
@@ -1847,7 +1884,8 @@ void AEPlanner::expandRRT(std::vector<std::tuple<std::vector<double>, std::vecto
     RCLCPP_ERROR_STREAM(this->get_logger(), "No valid nodes found!");
   }
 
-  first_iteration_ = false;
+  if (N_valid > 0)  // a retry is still the first
+    first_iteration_ = false;
   RCLCPP_INFO_STREAM(this->get_logger(), "RRT expansion finished");
 }
 
@@ -1918,6 +1956,7 @@ void AEPlanner::rewire(kdtree* kd_tree, RRTNode* new_node, double l, double r)
     
     kd_res_next(nearest);
   }
+  kd_res_free(nearest);
 }
 
 /*
@@ -3116,11 +3155,10 @@ void AEPlanner::octomapCallback(const octomap_msgs::msg::Octomap& msg)
     return;
   }
   
-  // Create shared_ptr from copy of the octree to ensure proper memory management
-  ot_ = std::make_shared<octomap::OcTree>(*ot);
-
-  // Use octomap's proper delete function instead of raw delete
-  delete ot;  // This should work, but if issues persist, use: deleteAbstractOcTree(aot);
+  ot_.reset(ot);  // takes it over: no copy of the map
+  map_count_++;
+  RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Map: %zu nodes, %zu MB",
+                       ot_->size(), ot_->memoryUsage() / 1000000);
   
   RCLCPP_DEBUG_STREAM(this->get_logger(), "Freeing ot_ done:");
 }
@@ -3164,6 +3202,15 @@ void AEPlanner::execute_aeplanner(const std::shared_ptr<GoalHandleAeplanner> goa
     RCLCPP_WARN(this->get_logger(), "Make sure it is being published and correctly mapped");
     goal_handle->abort(result);
     return;
+  }
+
+  // The map may be from before the drone got here: no scans are used while it flies fast.
+  // One map can already be on its way, so the second is surely newer.
+  if (!planned_before_)
+  {
+    planned_before_ = true;
+    if (!waitForMaps(2, 30.0))
+      RCLCPP_WARN(this->get_logger(), "No new map in 30 s; planning with the last one");
   }
 
   if (!ot_)
@@ -3227,6 +3274,14 @@ void AEPlanner::execute_aeplanner(const std::shared_ptr<GoalHandleAeplanner> goa
     //No previous branch exists, search for a new branch
     RCLCPP_ERROR_STREAM(this->get_logger(), "No previous branch available");    
     expandRRT(trajectories, all_ellipses);
+  }
+
+  auto give_up = std::chrono::steady_clock::now() + std::chrono::duration<double>(NO_SPOT_WAIT_S);
+  while (best_node_ == NULL && rclcpp::ok() && std::chrono::steady_clock::now() < give_up)
+  {
+    RCLCPP_WARN(this->get_logger(), "No free spot to fly to: trying again with a newer map");
+    if (waitForMaps(1, 10.0))
+      expandRRT(trajectories, all_ellipses);
   }
 
   //expand RRT took time

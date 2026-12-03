@@ -37,7 +37,7 @@ from std_msgs.msg import Bool
 
 from swarm_backend.config import default_config_path, load_config
 from swarm_backend.explore.goal_follower import (
-    DONE, NEW, GoalFollower, enu_quaternion, enu_to_ned, ned_to_enu, route_home)
+    DONE, NEW, FlightMonitor, GoalFollower, enu_quaternion, enu_to_ned, ned_to_enu, route_home)
 from swarm_backend.px4.px4_drone import PX4Drone
 from swarm_backend.runner import LAND_TIMEOUT_S, spinning, wait_until
 
@@ -45,18 +45,23 @@ from swarm_backend.runner import LAND_TIMEOUT_S, spinning, wait_until
 # goal this long after, the message was lost and is sent again. Not sooner: a late True
 # would count for DAEP's next goal.
 REACK_S = 1.0
+STUCK_S = 45.0  # no closer to the goal for this long; the simulation can be slow
 
 
 class Bridge:
     def __init__(self, node: Node, drone: PX4Drone, follower: GoalFollower, rate_hz: float,
-                 world_frame: str):
+                 world_frame: str, gimbal_down: bool = False):
         self.node, self.drone, self.follower = node, drone, follower
         self.log = node.get_logger()
         self.world_frame = world_frame
+        self.gimbal_down = gimbal_down
         self.flying = False  # set after take-off: publish the pose and take goals
         self.start = None  # NED position where the drone took off, set at take-off
         self.cruise_z = None  # NED z of the flight to the area
         self.completed = threading.Event()
+        self.monitor = FlightMonitor(round(STUCK_S * rate_hz))
+        self.crashed = False
+        self._completed_pub = node.create_publisher(Bool, '/exploration_completed', 1)
         self._acked = 0.0  # time.monotonic() of the last /goal_reached
         self._pose_pub = node.create_publisher(PoseStamped, 'simple_pose', 1)
         self._reached_pub = node.create_publisher(Bool, '/goal_reached', 1)
@@ -85,6 +90,16 @@ class Bridge:
     def _step(self) -> None:
         d = self.drone
         if not self.flying or d.position is None or d.attitude is None:
+            return
+        problem = self.monitor.check(d.armed, d.position, d.attitude, *self.follower.leg)
+        if problem:
+            self.flying = False
+            self.crashed = problem == 'crashed'
+            # explore/area.py reads this line.
+            self.log.error(f'Exploration ended early: the drone {"crashed" if self.crashed else "is stuck"}'
+                           f' at ({d.position[1]:.1f}, {d.position[0]:.1f}, {-d.position[2]:.1f}) m')
+            self._completed_pub.publish(Bool(data=True))  # save_map.py then saves the map
+            self.completed.set()
             return
         pose = PoseStamped()
         pose.header.stamp = self.node.get_clock().now().to_msg()
@@ -120,6 +135,8 @@ class Bridge:
             self.log.info(f'Flying to the area at ({start[0]:g}, {start[1]:g})')
             d.set_position(north, east, d.target[2])
             wait_until(lambda: d.reached(tolerance), timeout, 'the start of the area')
+        if self.gimbal_down:
+            d.aim_gimbal(-90.0, 0.0)  # repeated by the drone until it is released
         self.flying = True
         self.log.info('In the air: publishing the pose and taking goals from DAEP')
 
@@ -146,12 +163,15 @@ class Bridge:
     def land(self) -> None:
         d = self.drone
         self.flying = False
+        if self.gimbal_down:
+            d.release_gimbal()
         if not d.armed:
             return
         self.log.info('Landing')
         d.land()
         try:
-            wait_until(lambda: not d.armed, LAND_TIMEOUT_S, 'landing and auto-disarm')
+            wait_until(lambda: not d.armed, 30.0 if self.crashed else LAND_TIMEOUT_S,
+                       'landing and auto-disarm')
         except TimeoutError as e:
             self.log.error(str(e))
 
@@ -171,6 +191,12 @@ def main() -> int:
                         help='degrees from the goal yaw that count as reached (default 10)')
     parser.add_argument('--turn-step', type=float, default=30.0,
                         help='degrees per step of the first turn on the spot (default 30)')
+    parser.add_argument('--hold-yaw', action='store_true',
+                        help='never turn: for a sensor that sees all around')
+    parser.add_argument('--settle', type=float, default=0.0,
+                        help='seconds to wait at each goal, so a scan is taken while steady')
+    parser.add_argument('--gimbal-down', action='store_true',
+                        help='point the gimbal camera straight down while exploring')
     parser.add_argument('--world-frame', default='world', help='frame_id of the pose')
     parser.add_argument('--timeout', type=float, default=900.0,
                         help='seconds to wait for each take-off step; long, because Gazebo '
@@ -182,8 +208,10 @@ def main() -> int:
     node = Node('px4_bridge')
     drone = PX4Drone(node, config.drone(args.id), rate_hz=config.rate_hz)
     follower = GoalFollower(drone, config.position_tolerance, math.radians(args.yaw_tolerance),
-                            args.lead, math.radians(args.turn_step))
-    bridge = Bridge(node, drone, follower, config.rate_hz, args.world_frame)
+                            args.lead, math.radians(args.turn_step), args.hold_yaw,
+                            round(args.settle * config.rate_hz))
+    bridge = Bridge(node, drone, follower, config.rate_hz, args.world_frame,
+                    args.gimbal_down)
 
     # 'flying' until the first signal, 'returning' while flying back, 'landing' after.
     phase = ['flying']
@@ -207,7 +235,8 @@ def main() -> int:
             except (KeyboardInterrupt, TimeoutError) as e:
                 node.get_logger().warning(f'Stopping ({str(e) or "interrupted"})')
             phase[0] = 'returning'
-            bridge.return_home(config.position_tolerance, args.timeout)
+            if not bridge.crashed:
+                bridge.return_home(config.position_tolerance, args.timeout)
         except (KeyboardInterrupt, TimeoutError) as e:
             node.get_logger().warning(f'Not flying back ({str(e) or "interrupted again"}); '
                                       'landing where it is')

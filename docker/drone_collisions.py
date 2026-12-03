@@ -24,6 +24,9 @@ rendering 20 images a second instead of 30, which is all the detectors take (det
 used. Its gimbal (gimbal_cam20) is the friendly gimbal above; its PX4 airframe is
 x500_gimbal's (worlds/models/x500_gimbal_cam20/airframe).
 
+And gimbal_search, x500_lidar_360's gimbal: a narrower camera, 10 images a second, to find
+small things on the ground.
+
 Generated from the models installed in the image, so it follows PX4's x500 if that
 changes. Running it again gives the same result.
 """
@@ -41,6 +44,9 @@ HOSTILE_BASE = 'x500_hostile_base'
 CAMERA_RATE_HZ = 20  # the cam20 models' camera
 GIMBAL_CAM20 = 'gimbal_cam20'
 X500_GIMBAL_CAM20 = 'x500_gimbal_cam20'
+GIMBAL_SEARCH = 'gimbal_search'  # x500_lidar_360's (worlds/models)
+SEARCH_HFOV = 1.0472  # 60 deg: a 0.5 m drone on the ground is about 24 px wide from 23 m
+SEARCH_RATE_HZ = 10
 
 
 def set_bitmask(sdf_text: str, bitmask: int) -> tuple[str, int]:
@@ -102,6 +108,21 @@ def with_camera_rate(sdf_text: str, model: str, rate_hz: float) -> str:
     return ET.tostring(root, encoding='unicode')
 
 
+def with_camera_hfov(sdf_text: str, hfov: float) -> str:
+    """The gimbal model with its camera `hfov` radians wide."""
+    root = ET.fromstring(sdf_text)
+    for sensor in root.iter('sensor'):
+        if sensor.get('type') == 'camera':
+            camera = sensor.find('camera')
+            if camera is None:
+                camera = ET.SubElement(sensor, 'camera')
+            fov = camera.find('horizontal_fov')
+            if fov is None:
+                fov = ET.SubElement(camera, 'horizontal_fov')
+            fov.text = f'{hfov:g}'
+    return ET.tostring(root, encoding='unicode')
+
+
 def with_gimbal(sdf_text: str, model: str, gimbal: str) -> str:
     """x500_gimbal renamed `model`, including model://gimbal as `gimbal` instead."""
     root = ET.fromstring(sdf_text)
@@ -137,6 +158,10 @@ def main(argv: list[str]) -> int:
     drone = copy_model(models, 'x500_gimbal', X500_GIMBAL_CAM20) / 'model.sdf'
     drone.write_text(with_gimbal(drone.read_text(), X500_GIMBAL_CAM20, GIMBAL_CAM20))
     print(f'{X500_GIMBAL_CAM20}: x500_gimbal with its camera at {CAMERA_RATE_HZ} Hz')
+    search = copy_model(models, 'gimbal', GIMBAL_SEARCH) / 'model.sdf'
+    search.write_text(with_camera_hfov(
+        with_camera_rate(search.read_text(), GIMBAL_SEARCH, SEARCH_RATE_HZ), SEARCH_HFOV))
+    print(f'{GIMBAL_SEARCH}: gimbal with a {SEARCH_HFOV:g} rad camera at {SEARCH_RATE_HZ} Hz')
     return 0
 
 

@@ -35,6 +35,7 @@
 #include "data_structures.h"
 
 // synch this shit
+#include <atomic>
 #include <mutex>
 
 class AEPlannerViz;
@@ -84,6 +85,11 @@ private:
   double dt_;
 
   bool first_iteration_{true};
+  bool planned_before_{false};
+  std::atomic<int> map_count_{0};  // maps received
+
+  // Wait until `maps` more maps have come, at most `seconds`. False if they did not.
+  bool waitForMaps(int maps, double seconds);
 
 
   // Clients

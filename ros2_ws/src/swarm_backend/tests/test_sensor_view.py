@@ -136,3 +136,13 @@ def test_detection_topic_is_where_the_detector_publishes():
     from swarm_backend.sim.sensor_view import detection_debug_topic
     for drone_id in (0, 1, 3):
         assert detection_debug_topic(drone_id) == offset_topic(drone_id, 'debug')
+
+
+def test_mapping_drone_shows_its_raw_camera():
+    from swarm_backend.sim.sensor_view import detection_debug_topic, view_detection_topic
+    assert view_detection_topic(Drone('w', 'x500_lidar_360', 0)) is None
+    assert view_detection_topic(Drone('w', 'x500_gimbal', 2)) == detection_debug_topic(2)
+    sensors = find_sensors(['/world/w/model/x500_lidar_360_0/link/camera_link/sensor/camera/image'], 0)
+    displays = rviz_config(TEMPLATE, sensors, None)['Visualization Manager']['Displays']
+    image, = [d for d in displays if d['Class'] == 'rviz_default_plugins/Image']
+    assert image['Enabled'] and image['Topic']['Value'] == '/camera/image'

@@ -25,7 +25,7 @@ from swarm_backend.datagen.save_images import RGB_INT8, png_bytes
 MODEL_NAME = 'hive_overhead_camera'
 IMAGE_TOPIC = '/hive_overhead/image'
 DEFAULT_HFOV = 0.6  # radians; narrow, so trees and tents lean outward little at the edges
-OUT_DIR = Path(__file__).resolve().parent / 'ui' / 'static'
+OUT_DIR = Path(__file__).resolve().parents[1] / 'ui' / 'static'
 WORLD_TOPIC = re.compile(r'^/world/(?P<world>[^/]+)/')
 SERVICE_TIMEOUT_MS = 5000
 IMAGE_TIMEOUT_S = 180.0  # a big image takes a while without a GPU

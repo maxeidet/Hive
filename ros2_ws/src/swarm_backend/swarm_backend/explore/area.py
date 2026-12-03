@@ -32,10 +32,10 @@ DEFAULT_Z_MAX = 5.0
 MIN_HALF_SIZE_M = 2.0  # a smaller box leaves DAEP no room to sample
 # Heights the operator UI sends, since its Map area can be drawn anywhere, also over the
 # forest: the flight to the area at 23 m is above the tallest tree in hive_base (20 m), so the
-# straight line there cannot hit anything, and DAEP then goes down to 2 m inside the box. The
-# same values as scenarios/hive_base_forest.txt. At 4 m (DEFAULT_ALT) a drone flew into a tree.
+# straight line there cannot hit anything, and DAEP then goes down inside the box. As in
+# scenarios/hive_base_forest.txt, but for UI_Z_MIN. At 4 m (DEFAULT_ALT) a drone flew into a tree.
 UI_ALT = 23.0
-UI_Z_MIN = 2.0
+UI_Z_MIN = 0.5  # lower than hive_base_forest.txt: DAEP then counts the space just above the ground
 UI_Z_MAX = 24.0
 
 # What the exploration is doing, in order. DONE, STOPPED and FAILED end it.
@@ -159,6 +159,8 @@ _PROGRESS = [
     (re.compile(r'daep\.px4_bridge\]: In the air'), EXPLORING),
     (re.compile(r'exploration complete!', re.IGNORECASE), LANDING),
 ]
+_BRIDGE_ENDED = re.compile(r'\[daep_bridge-\d+\]: process has finished')
+_ENDED_EARLY = re.compile(r'Exploration ended early: (.*)')
 _RETURNING = re.compile(r'daep\.px4_bridge\]: Returning to the take-off point')
 _MAP_SAVED = re.compile(r'Map saved: (\S+)')
 _LANDED = re.compile(r'daep\.px4_bridge\.drone\d+\]: disarmed')
@@ -170,29 +172,44 @@ class Progress:
     """Follows one exploration through the launch's output lines."""
     status: Status = field(default_factory=Status)
     landed: bool = False
+    crashed: bool = False
+    bridge_ended: bool = False  # a crashed drone may lie there without PX4 disarming it
+    failure: str = ''  # why a run that lands and saves its map still failed
+    return_now: bool = False  # a node died in flight: the drone must be brought home
 
     def line(self, text: str) -> None:
         s = self.status
+        if s.state == FAILED and _LANDED.search(text):
+            self.landed = True
         if s.state in FINISHED or s.state == STOPPING and not _LANDED.search(text):
+            return
+        if _BRIDGE_ENDED.search(text):
+            self.bridge_ended = True
+        if m := _ENDED_EARLY.search(text):
+            self.crashed = 'the drone crashed' in text
+            self.failure = f'Stopped early: {m.group(1).strip()}'
+            self.status = replace(s, state=LANDING, detail=self.failure)
             return
         for pattern, state in _PROGRESS:
             if pattern.search(text):
                 self.status = replace(s, state=state, detail='')
                 return
         if _RETURNING.search(text):
-            self.status = replace(s, detail='Flying back to the take-off point')
+            self.status = replace(s, detail=self.failure or 'Flying back to the take-off point')
         elif m := _MAP_SAVED.search(text):
             self.status = replace(s, map_path=m.group(1))
         elif _LANDED.search(text):
             self.landed = True
         elif m := _DIED.search(text):
             if s.state != STOPPING:
+                self.return_now = s.state != LANDING  # else it is already on its way
                 self.status = replace(s, state=FAILED, detail=f'{m.group(1)} stopped unexpectedly')
 
     @property
     def finished_flying(self) -> bool:
         """DAEP is done, the map is saved and the drone is down: the launch can be stopped."""
-        return self.status.state == LANDING and self.landed and self.status.map_path is not None
+        down = self.landed or (self.crashed and self.bridge_ended)
+        return self.status.state == LANDING and down and self.status.map_path is not None
 
 
 def last_coverage(csv_text: str) -> float | None:

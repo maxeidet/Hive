@@ -27,12 +27,25 @@ import numpy as np
 import yaml
 
 from swarm_backend.sim.sensor_view import (
-    BODY_FRAME, DEPTH_TOPIC, QOS, WORLD_FRAME, Sensor, TFPublisher, bridge_config, find_drone,
+    BODY_FRAME, DEPTH_CAMERAS, DEPTH_DOWN_MODEL, DEPTH_TOPIC, LIDAR_360_MODEL, LIDAR_SCANS, QOS, WORLD_FRAME, Sensor, TFPublisher, bridge_config, find_drone,
     find_sensors, gz_topics, rviz_config)
 
 DEFAULT_NS = 'mapping'
-DEFAULT_RESOLUTION = 0.1  # metres per voxel
+DEFAULT_RESOLUTION = 0.25  # metres per voxel; the exploration launch gives DAEP the same
+# octomap's probability that a voxel is occupied after a ray passed through it; its own default
+# is 0.4. Trees are part gaps, so rays keep passing through their voxels, which then came and
+# went. Closer to 0.5 a miss counts less: at 0.49 a voxel that is surely occupied takes about
+# 87 misses in a row to go away (9 at 0.4). At 0.5 or more nothing would become free space.
+MISS_PROBABILITY = 0.49
 DEFAULT_MAX_RANGE = 8.0  # metres; points further away are only used to clear free space
+EXPLORE_RANGE = 18.0  # metres, for an exploration; just under what x500_depth sees (19.1 m)
+EXPLORE_RANGE_FAR = 30.0  # x500_depth_down sees 31 m: the ground from 23 m up
+# x500_lidar_360 sees 31 m too, but the furthest points are the least exact. Not below 23 m, the
+# height an exploration starts at, or the ground is out of reach.
+EXPLORE_RANGE_LIDAR = 24.0
+LIDAR_PERIOD_S = 0.7  # at most one scan in this time goes into the map: DAEP reads every new map
+# With --box, how far outside it the map goes: metres to the sides, and up and down.
+BOX_MARGIN, BOX_MARGIN_Z = 3.0, 1.0
 DEFAULT_WAIT = 60.0  # seconds to wait for the drone's sensor in Gazebo
 DEFAULT_CLOUD_STEP = 4  # every 4th pixel of the depth image each way: 7 cm apart at 8 m
 
@@ -119,18 +132,131 @@ def with_free_rays(points: np.ndarray, scale: float, free_range: float,
     return out[np.isfinite(out).all(axis=-1)]
 
 
+def lidar_directions(h: int, w: int, scan: dict) -> np.ndarray:
+    """Unit vectors (h, w, 3) of a lidar's rays: rows go from the lowest to the highest beam,
+    columns from the first to the last azimuth, evenly, ends included (gpu_lidar)."""
+    el = np.linspace(*scan['vertical'], h)[:, None]
+    az = np.linspace(*scan['horizontal'], w)[None, :]
+    return np.stack(np.broadcast_arrays(np.cos(el) * np.cos(az), np.cos(el) * np.sin(az),
+                                        np.sin(el)), axis=-1)
+
+
+def lidar_with_free_rays(points: np.ndarray, directions: np.ndarray,
+                         free_range: float, free_step: int = 1) -> np.ndarray:
+    """A lidar's cloud (h, w, 3) as (n, 3) float32, with each ray that hit nothing as a point
+    `free_range` metres out (see with_free_rays). Gazebo gives such a ray as infinity times its
+    direction, and one that was too close as minus that; those are dropped.
+    Of the points at or beyond `free_range` - 1 (the map's range), which only clear space, every
+    `free_step`-th each way is kept."""
+    main = np.abs(directions).argmax(axis=-1)[..., None]  # the component that is surely not 0
+    sign = np.sign(np.take_along_axis(directions, main, axis=-1))
+    missed = np.take_along_axis(points, main, axis=-1) * sign == np.inf
+    out = np.where(missed, directions * free_range, points).astype(np.float32)
+    if free_step > 1:
+        with np.errstate(invalid='ignore', over='ignore'):
+            far = np.linalg.norm(out, axis=-1) >= free_range - 1.0
+        keep = np.zeros(far.shape, dtype=bool)
+        keep[::free_step, ::free_step] = True
+        out = np.where((far & ~keep)[..., None], np.nan, out)
+    return out[np.isfinite(out).all(axis=-1)]
+
+
+def rotation(q: tuple) -> np.ndarray:
+    """Rotation matrix of a quaternion (x, y, z, w)."""
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def rays_in_box(points: np.ndarray, position: Point, q: tuple, box: tuple[float, ...],
+                free_from: float) -> np.ndarray:
+    """The points (n, 3), in the drone's frame, whose rays belong in a map of `box` (x, y, z
+    min, then max, in the world frame). Kept: hits inside the box, and rays with at least half
+    their length in it, which clear space there. octomap_server cannot end a ray early, so
+    half outside is the price of the free space inside. Hits below the box are always
+    dropped (ground that is not there). A point at `free_from` metres or more is no hit."""
+    lo, hi = np.array(box[:3]), np.array(box[3:])
+    start = np.array(position)
+    way = points.astype(np.float64) @ rotation(q).T
+    end = start + way
+    with np.errstate(divide='ignore', invalid='ignore'):
+        a, b = (lo - start) / way, (hi - start) / way
+    inside = (start >= lo) & (start <= hi)
+    flat = way == 0  # along this axis the ray stays where it starts
+    near = np.where(flat, np.where(inside, -np.inf, np.inf), np.minimum(a, b))
+    far = np.where(flat, np.where(inside, np.inf, -np.inf), np.maximum(a, b))
+    share = (np.minimum(far.min(axis=1), 1.0) - np.maximum(near.max(axis=1), 0.0))
+    hit = np.linalg.norm(way, axis=1) < free_from
+    in_box = ((end >= lo) & (end <= hi)).all(axis=1)
+    below = hit & (end[:, 2] < lo[2])
+    return points[((hit & in_box) | (share >= 0.5)) & ~below]
+
+
+class Steadiness:
+    """Whether the drone was steady around a time, from its poses. While it tilts, turns or
+    flies fast a small error in time or attitude puts far points metres off."""
+
+    MAX_TILT = math.radians(6.0)
+    MAX_TURN = math.radians(15.0)  # per second
+    MAX_SPEED = 1.5  # m/s
+    WINDOW_S = 0.3  # before the scan
+    KEEP_S = 3.0
+
+    def __init__(self):
+        self._poses: list[tuple] = []
+        self._lock = threading.Lock()
+
+    def add(self, stamp: float, position: Point, q: tuple) -> None:
+        with self._lock:
+            if self._poses and stamp < self._poses[-1][0]:  # the world was reset
+                self._poses.clear()
+            self._poses.append((stamp, position, q))
+            while self._poses[0][0] < stamp - self.KEEP_S:
+                self._poses.pop(0)
+
+    def pose(self, stamp: float):
+        """(position, quaternion) nearest in time, None if there is none."""
+        with self._lock:
+            poses = list(self._poses)
+        if not poses:
+            return None
+        return min(poses, key=lambda p: abs(p[0] - stamp))[1:]
+
+    def steady(self, stamp: float) -> bool:
+        with self._lock:
+            poses = [p for p in self._poses if stamp - self.WINDOW_S <= p[0] <= stamp + 0.05]
+        if len(poses) < 3:
+            return False  # not known
+        for _, _, (x, y, _, _) in poses:
+            if math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))) > self.MAX_TILT:
+                return False
+        dt = poses[-1][0] - poses[0][0]
+        if dt <= 0.0:
+            return False
+        dot = min(1.0, abs(sum(a * b for a, b in zip(poses[0][2], poses[-1][2]))))
+        return (math.dist(poses[0][1], poses[-1][1]) / dt <= self.MAX_SPEED
+                and 2.0 * math.acos(dot) / dt <= self.MAX_TURN)
+
+
 class FreeRays:
     """Republishes a depth camera's cloud on `out_topic` for octomap_server, through
     with_free_rays. Until a cloud has enough returns to fit the camera, clouds pass through
     unchanged. Needs rclpy initialised (TFPublisher does that)."""
 
-    def __init__(self, name: str, in_topic: str, out_topic: str, free_range: float, step: int):
+    def __init__(self, name: str, in_topic: str, out_topic: str, free_range: float, step: int,
+                 scan: dict | None = None, steady=None, crop=None,
+                 period: float = 0.0):
         import rclpy
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.qos import QoSProfile, ReliabilityPolicy
         from sensor_msgs.msg import PointCloud2
 
-        self._free_range, self._step = free_range, step
+        self._free_range, self._step, self._scan = free_range, step, scan
+        self._steady = steady  # steady(stamp) -> bool: only scans it accepts are used
+        self._crop = crop  # crop(points, stamp) -> points
+        self._period, self._sent = period, -math.inf
+        self._directions: np.ndarray | None = None
         self._scale: float | None = None
         self._node = rclpy.create_node(name)
         self._pub = self._node.create_publisher(PointCloud2, out_topic, 1)
@@ -152,6 +278,11 @@ class FreeRays:
     def _on_cloud(self, msg) -> None:
         from sensor_msgs.msg import PointCloud2, PointField
 
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec / 1e9
+        if self._steady is not None and not self._steady(stamp):
+            return
+        if time.monotonic() - self._sent < self._period:
+            return
         offsets = {f.name: f.offset for f in msg.fields}
         if msg.is_bigendian or msg.row_step != msg.width * msg.point_step:
             self._pub.publish(msg)
@@ -161,12 +292,22 @@ class FreeRays:
             'offsets': [offsets[n] for n in 'xyz'], 'itemsize': msg.point_step}))
         points = np.stack([raw['x'], raw['y'], raw['z']], axis=-1).reshape(
             msg.height, msg.width, 3)
-        if self._scale is None:
-            self._scale = pixel_scale(points)
+        if self._scan is not None:
+            if self._directions is None:
+                self._directions = lidar_directions(msg.height, msg.width, self._scan)
+            out = lidar_with_free_rays(points, self._directions, self._free_range, 2)
+        else:
             if self._scale is None:
-                self._pub.publish(msg)
-                return
-        out = with_free_rays(points, self._scale, self._free_range, self._step)
+                self._scale = pixel_scale(points)
+                if self._scale is None:
+                    self._pub.publish(msg)
+                    return
+            out = with_free_rays(points, self._scale, self._free_range, self._step)
+        if self._crop is not None:
+            out = self._crop(out, stamp)
+        if not len(out):
+            return
+        self._sent = time.monotonic()
         cloud = PointCloud2(header=msg.header, height=1, width=len(out), is_dense=True,
                             point_step=12, row_step=12 * len(out), data=out.tobytes())
         cloud.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1)
@@ -176,6 +317,24 @@ class FreeRays:
     def close(self) -> None:
         self._executor.shutdown()
         self._node.destroy_node()
+
+
+def explore_range(model: str | None) -> float:
+    """How far an exploration with this drone model maps. Never more than its depth cameras
+    see: a pixel without a return clears the space out to the map's range."""
+    return {DEPTH_DOWN_MODEL: EXPLORE_RANGE_FAR,
+            LIDAR_360_MODEL: EXPLORE_RANGE_LIDAR}.get(model, EXPLORE_RANGE)
+
+
+def sees_all_around(model: str | None) -> bool:
+    """Whether the drone need not turn to look around."""
+    return model == LIDAR_360_MODEL
+
+
+def clouds_to_map(clouds: list[Sensor], model: str) -> list[Sensor]:
+    """The point clouds the map is built from: every depth camera of a model that has several,
+    else the first cloud."""
+    return clouds if len(DEPTH_CAMERAS.get(model, [])) > 1 else clouds[:1]
 
 
 def wait_for_clouds(drone_id: int, timeout: float, topics=None, sleep=time.sleep,
@@ -189,7 +348,8 @@ def wait_for_clouds(drone_id: int, timeout: float, topics=None, sleep=time.sleep
         names = topics()
         drone = find_drone(names, drone_id)
         clouds = point_clouds(find_sensors(names, drone_id)) if drone else []
-        if clouds or clock() >= deadline:
+        wanted = max(1, len(DEPTH_CAMERAS.get(drone.model, []))) if drone else 1
+        if len(clouds) >= wanted or clock() >= deadline:
             return drone, clouds
         sleep(1.0)
 
@@ -203,7 +363,8 @@ def ros_executable(package: str, executable: str) -> str:
 
 def octomap_args(cloud_topic: str, ns: str, tf_topic: str, clock_topic: str,
                  resolution: float = DEFAULT_RESOLUTION,
-                 max_range: float = DEFAULT_MAX_RANGE) -> list[str]:
+                 max_range: float = DEFAULT_MAX_RANGE,
+                 miss: float = MISS_PROBABILITY) -> list[str]:
     """ROS arguments for octomap_server on `cloud_topic`, in namespace `ns`, with TF and the
     sim clock read from the private topics."""
     return [
@@ -218,6 +379,7 @@ def octomap_args(cloud_topic: str, ns: str, tf_topic: str, clock_topic: str,
         '-p', f'base_frame_id:={BODY_FRAME}',
         '-p', f'resolution:={resolution}',
         '-p', f'sensor_model.max_range:={max_range}',
+        '-p', f'sensor_model.miss:={miss}',
         '-p', 'publish_free_space:=true',
     ]
 
@@ -268,6 +430,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--cloud-step', type=int, default=DEFAULT_CLOUD_STEP,
                         help='use every Nth pixel of a depth camera each way '
                              f'(default {DEFAULT_CLOUD_STEP})')
+    parser.add_argument('--box', type=float, nargs=6,
+                        metavar=('X0', 'Y0', 'Z0', 'X1', 'Y1', 'Z1'),
+                        help='map only this box (world frame, ENU) and a small edge; lidar 360 only')
     parser.add_argument('--rviz', type=Path,
                         help='RViz layout template; opens RViz with the map when given')
     args = parser.parse_args(argv)
@@ -285,19 +450,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f'Drone {args.id} ({drone.name}) has no depth camera or lidar, so it cannot map. '
               'Use a model such as gz_x500_depth or gz_x500_lidar_3d.')
         return 1
+    clouds = clouds_to_map(clouds, drone.model)
     cloud = clouds[0]
     frames = list(dict.fromkeys([BODY_FRAME] + [s.frame for s in clouds]))
     private = f'/mapping_{args.id}'
     tf_topic, clock_topic = f'{private}/tf', f'{private}/clock'
     ns = args.ns.strip('/')
-    # A depth camera's cloud goes to octomap_server through FreeRays, a lidar's directly.
-    map_cloud = f'{private}/cloud' if is_depth_camera(cloud) else cloud.ros_topic
+    # A depth camera's cloud, and that of a lidar whose scan we know, goes to octomap_server
+    # through FreeRays, other lidars' directly.
+    scan = LIDAR_SCANS.get(drone.model)
+    map_cloud = f'{private}/cloud' if scan or is_depth_camera(cloud) else cloud.ros_topic
 
-    print(f'Drone {args.id} ({drone.name}) maps with {cloud.name}:')
-    print(f'  cloud: {cloud.gz_topic} -> {cloud.ros_topic}')
+    print(f'Drone {args.id} ({drone.name}) maps with {", ".join(c.name for c in clouds)}:')
+    for c in clouds:
+        print(f'  cloud: {c.gz_topic} -> {c.ros_topic}')
     if map_cloud != cloud.ros_topic:
-        print(f'         -> {map_cloud} (every {args.cloud_step}. pixel; pixels without a '
-              'return clear free space)')
+        print(f'         -> {map_cloud} (' + ('' if scan else f'every {args.cloud_step}. pixel; ')
+              + 'rays without a return clear free space)')
     print(f'  TF:    {WORLD_FRAME} -> {drone.name} -> {", ".join(frames)} on {tf_topic}')
     print(f'  map:   /{ns}/octomap_full, voxels /{ns}/occupied_cells_vis_array '
           f'({args.resolution} m, range {args.max_range} m)')
@@ -309,12 +478,23 @@ def main(argv: list[str] | None = None) -> int:
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
 
-    tf = TFPublisher(drone, frames, tf_topic)
-    free_rays = None
-    if map_cloud != cloud.ros_topic:
-        free_rays = FreeRays(f'mapping_free_rays_{args.id}', cloud.ros_topic, map_cloud,
-                             args.max_range + 1.0, args.cloud_step)
-    bridge = start_bridge(bridge_config(clouds[:1], clock_topic=clock_topic),
+    steadiness = Steadiness() if scan else None
+    tf = TFPublisher(drone, frames, tf_topic, steadiness.add if steadiness else None)
+    crop = None
+    if args.box and steadiness:
+        edge = np.array([BOX_MARGIN, BOX_MARGIN, BOX_MARGIN_Z])
+        box = (*(np.array(args.box[:3]) - edge), *(np.array(args.box[3:]) + edge))
+
+        def crop(points, stamp):
+            pose = steadiness.pose(stamp)
+            return points[:0] if pose is None else rays_in_box(points, *pose, box, args.max_range)
+    free_rays = []
+    if map_cloud != cloud.ros_topic:  # every depth camera goes into the one map cloud topic
+        free_rays = [FreeRays(f'mapping_free_rays_{args.id}_{c.name}', c.ros_topic, map_cloud,
+                              args.max_range + 1.0, args.cloud_step, scan,
+                              steadiness.steady if steadiness else None, crop,
+                              LIDAR_PERIOD_S if scan else 0.0) for c in clouds]
+    bridge = start_bridge(bridge_config(clouds, clock_topic=clock_topic),
                           f'mapping_bridge_{args.id}')
     log_dir = Path('/tmp')
     procs = [bridge]
@@ -329,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                 rviz_file = log_dir / f'mapping_{args.id}.rviz'
                 template = yaml.safe_load(args.rviz.read_text())
                 rviz_file.write_text(yaml.safe_dump(
-                    mapping_rviz_config(template, clouds[:1], ns), sort_keys=False))
+                    mapping_rviz_config(template, clouds, ns), sort_keys=False))
                 with open(log_dir / f'mapping_rviz_{args.id}.log', 'w') as rviz_log:
                     subprocess.run(
                         ['rviz2', '-d', str(rviz_file), '--ros-args', '-p', 'use_sim_time:=true',
@@ -345,8 +525,8 @@ def main(argv: list[str] | None = None) -> int:
                 proc.terminate()
             for proc in procs:
                 proc.wait()
-            if free_rays is not None:
-                free_rays.close()
+            for rays in free_rays:
+                rays.close()
             tf.close()
     return 0
 

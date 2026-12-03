@@ -631,11 +631,7 @@ void Rrt::octomapCallback(const octomap_msgs::msg::Octomap& msg)
   // RCLCPP_DEBUG_STREAM(this->get_logger(), "Freeing ot_");
   octomap::AbstractOcTree* aot = octomap_msgs::fullMsgToMap(msg);
   octomap::OcTree* ot = (octomap::OcTree*)aot;
-  ot_ = std::make_shared<octomap::OcTree>(*ot);
-
-  if (ot) {
-    delete ot;
-  }
+  ot_.reset(ot);  // takes it over: no copy of the map
   //  RCLCPP_DEBUG_STREAM(this->get_logger(), "Freeing ot_ done:");
 }
 
@@ -1101,6 +1097,7 @@ RrtNode* Rrt::chooseParent(kdtree* kd_tree, Eigen::Vector3d node, double l)
   kdres* nearest = kd_nearest_range3(kd_tree, node[0], node[1], node[2], l); //Why + 0.5 here?
   if (kd_res_size(nearest) <= 0)
   {
+    kd_res_free(nearest);
     nearest = kd_nearest3(kd_tree, node[0], node[1], node[2]);
   }
   if (kd_res_size(nearest) <= 0)
@@ -1764,6 +1761,7 @@ void Rrt::rewire(kdtree* kd_tree, RrtNode* new_node, double l, double r, geometr
     }
     kd_res_next(nearest);
   }
+  kd_res_free(nearest);
 }
 
 

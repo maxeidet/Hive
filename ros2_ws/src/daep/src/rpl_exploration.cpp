@@ -17,6 +17,9 @@ using namespace std::chrono_literals;
 
 int const GOAL_PUB_FREQ = 15;
 
+// How often to ask again, a second apart, when the planner gives no plan.
+static const int MAX_PLAN_RETRIES = 30;
+
 RplExploration::RplExploration() : Node("rpl_exploration"), drone_freeze(false), goal_reached(false),
                                    prev_goal_reached(false), prev_avoidance(false), avoidance(false), have_pose(false),
                                    path_length(0.0), aep_have_result(false), rrt_have_result(false), new_plan(false),
@@ -29,6 +32,7 @@ RplExploration::RplExploration() : Node("rpl_exploration"), drone_freeze(false),
   this->declare_parameter("look_ahead_horizon", 5);
   this->declare_parameter("iteration_limit", 1000000);
   this->declare_parameter("coverage_threshold", 0.0);
+  this->declare_parameter("coverage_min_iterations", 0);
   this->declare_parameter("coverage_stall_rounds", 0);
   this->declare_parameter("coverage_stall_gain", 1.0);
   this->declare_parameter("drone_freeze", false);
@@ -45,6 +49,7 @@ RplExploration::RplExploration() : Node("rpl_exploration"), drone_freeze(false),
   look_ahead_horizon = this->get_parameter("look_ahead_horizon").as_int();
   iteration_limit = this->get_parameter("iteration_limit").as_int();
   coverage_threshold = this->get_parameter("coverage_threshold").as_double();
+  coverage_min_iterations = this->get_parameter("coverage_min_iterations").as_int();
   coverage_stall_rounds = this->get_parameter("coverage_stall_rounds").as_int();
   coverage_stall_gain = this->get_parameter("coverage_stall_gain").as_double();
   drone_freeze = this->get_parameter("drone_freeze").as_bool();
@@ -167,6 +172,7 @@ void RplExploration::rrt_send_goal(geometry_msgs::msg::PoseStamped start, geomet
 void RplExploration::aep_send_goal(int actions_taken, int iteration) {
 
   aep_have_result = false;
+  aep_failed = false;
   
   if (!this->aeplanner_action_client->wait_for_action_server()) {
     RCLCPP_ERROR(this->get_logger(), "AEP Action server not available after waiting");
@@ -246,12 +252,15 @@ void RplExploration::aep_result_callback(const GoalHandleAepAction::WrappedResul
     break;
   case rclcpp_action::ResultCode::ABORTED:
     RCLCPP_ERROR(this->get_logger(), "Goal was aborted");
+    aep_failed = true;
     return;
   case rclcpp_action::ResultCode::CANCELED:
     RCLCPP_ERROR(this->get_logger(), "Goal was canceled");
+    aep_failed = true;
     return;
   default:
     RCLCPP_ERROR(this->get_logger(), "Unknown result code");
+    aep_failed = true;
     return;
   }
   RCLCPP_INFO(this->get_logger(), "got result");
@@ -605,8 +614,19 @@ void RplExploration::start_real_exploration() {
     aep_send_goal(actions_taken, iteration);
 
    
-    while(!aep_have_result) {
+    int retries = 0;
+    while(!aep_have_result && rclcpp::ok() && retries < MAX_PLAN_RETRIES) {
       usleep(50000);
+      if (aep_failed) {
+        retries++;
+        RCLCPP_WARN(this->get_logger(), "The planner gave no plan; asking again (%d)", retries);
+        sleep(1);
+        aep_send_goal(actions_taken, iteration);
+      }
+    }
+    if (!aep_have_result) {
+      RCLCPP_ERROR(this->get_logger(), "Exploration ended early: the planner gave no plan");
+      break;
     }
 
     /*
@@ -649,7 +669,14 @@ void RplExploration::start_real_exploration() {
 
       if (!aep_result.frontiers.poses.size() or global_counter == global_planner_counter)
       {
-        RCLCPP_WARN(this->get_logger(), "Exploration complete!");
+        daep_msgs::srv::Coverage::Response now;
+        double mapped = get_coverage(now) ? now.coverage_p : 0.0;
+        // Nothing left to see is only believable after some of the area was seen.
+        if (iteration == 1 || mapped < 20.0)
+          RCLCPP_ERROR(this->get_logger(), "Exploration ended early: nowhere to fly to at %.1f %% coverage, %d rounds flown",
+                       mapped, iteration - 1);
+        else
+          RCLCPP_WARN(this->get_logger(), "Exploration complete!");
         //Stop the path length timer for the last time
         break;
       }
@@ -798,7 +825,8 @@ void RplExploration::start_real_exploration() {
       double occupied_space = response.occupied;
       double unmapped_space = response.unmapped;
       coveragefile << elapsed.seconds() << ", " <<coverage_m3 << ", " <<  coverage_p << ", " << free_space << ", "  << occupied_space << ", " <<  unmapped_space << std::endl;
-      if (coverage_threshold > 0.0 && coverage_p >= coverage_threshold) {
+      // iteration was already increased: iteration - 1 are done
+      if (coverage_threshold > 0.0 && coverage_p >= coverage_threshold && iteration > coverage_min_iterations) {
         RCLCPP_WARN(this->get_logger(), "Coverage %.1f %% reached the threshold (%.1f %%), exploration complete!",
                     coverage_p, coverage_threshold);
         break;

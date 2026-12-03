@@ -137,7 +137,8 @@
 #                                      (the scenarios restart Gazebo this way between runs).
 #
 # spawn TYPE: plain, lidar (360° 3D, our model), lidar2d, lidar_front, lidar_down (1-beam
-#   rangefinders), camera, camera_down, depth (RGB + depth), flow, gimbal, gimbal_labels
+#   rangefinders), camera, camera_down, depth (RGB + depth), depth_down
+#   (depth cameras forward and down, our model), lidar_360 (for mapping, our model), flow, gimbal, gimbal_labels
 #   (gimbal + bounding-box cameras for training labels, our model), or any PX4_SIM_MODEL
 #   such as gz_x500_depth. It takes the lowest instance id that is not running and that id's
 #   swarm.yaml spawn_pose (so the shell can fly it), else a free spot at (4*id, -5, 0).
@@ -213,6 +214,8 @@ model_for() {
     camera)      echo gz_x500_mono_cam ;;
     camera_down) echo gz_x500_mono_cam_down ;;
     depth)       echo gz_x500_depth ;;
+    lidar_360)   echo gz_x500_lidar_360 ;;
+    depth_down)  echo gz_x500_depth_down ;;
     flow)        echo gz_x500_flow ;;
     gimbal)      echo gz_x500_gimbal ;;
     gimbal_labels) echo gz_x500_gimbal_labels ;;
@@ -407,6 +410,7 @@ restart() {
   copy_models
   # Same as the start scripts, but detached: the PX4 shell is not on a terminal.
   docker exec -dit "$CONTAINER" bash -c "
+    ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_$model >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${model#gz_}/airframe 2>/dev/null || echo 4001)
     export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0 > /tmp/px4_0.log 2>&1"
 

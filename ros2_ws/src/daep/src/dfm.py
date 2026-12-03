@@ -119,6 +119,10 @@ class DynamicFrequencyMap(Node):
         normalized_grid = self.normalize_grid()
         x = int((request.point.x - self.round_min_x) / self.square_size)
         y = int((request.point.y - self.round_min_y) / self.square_size)
+        # The bounds are rounded (a negative max away from the area), so a point near the
+        # edge can fall just outside the grid: use the nearest cell.
+        x = min(max(x, 0), self.array_size_x - 1)
+        y = min(max(y, 0), self.array_size_y - 1)
         response.score =  normalized_grid[x, y]
         print("DFM score at (", request.point.x, ",", request.point.y, ") = ", response.score)
         return response

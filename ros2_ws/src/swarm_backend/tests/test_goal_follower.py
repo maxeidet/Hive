@@ -4,7 +4,7 @@ import math
 import pytest
 
 from swarm_backend.explore.goal_follower import (
-    ACTIVE, DONE, IGNORED, NEW, GoalFollower, carrot, enu_quaternion, enu_to_ned, ned_to_enu,
+    ACTIVE, DONE, IGNORED, NEW, FlightMonitor, GoalFollower, carrot, enu_quaternion, enu_to_ned, ned_to_enu,
     roll_pitch_yaw, route_home, swap_yaw, wrap)
 
 
@@ -133,3 +133,36 @@ def test_route_home_climbs_first_then_goes_across():
 def test_route_home_never_descends_on_the_way():
     # Already above the cruise height: straight across at its own height.
     assert route_home((10.0, -30.0, -25.0), (0.0, 5.0, -0.1), -23.0) == [(0.0, 5.0, -25.0)]
+
+
+def test_hold_yaw_never_turns():
+    drone = FakeDrone(yaw=0.4)
+    follower = GoalFollower(drone, hold_yaw=True)
+    assert follower.on_goal('turn', (0.0, 0.0, 2.0), 0.0, initial_motion=True) == NEW
+    assert run(follower, drone) == 1  # no turn on the spot
+    assert follower.on_goal('a', (3.0, 0.0, 2.0), 2.5) == NEW
+    run(follower, drone)
+    assert drone.position == pytest.approx((0.0, 3.0, -2.0))
+    assert all(yaw == pytest.approx(0.4) for _, yaw in drone.setpoints)
+
+
+def test_settles_at_each_goal():
+    drone = FakeDrone()
+    plain, settling = GoalFollower(drone), GoalFollower(FakeDrone(), settle_steps=8)
+    for f in (plain, settling):
+        f.on_goal('a', (0.5, 0.0, 2.0), math.pi / 2)
+    assert run(settling, settling.drone) == run(plain, drone) + 8
+
+
+def test_flight_monitor():
+    from swarm_backend.explore.goal_follower import FlightMonitor
+    up, a, b = (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, -20.0), (0.0, 5.0, -19.0)
+    check = lambda armed=True, p=a, q=up, n=1: [m.check(armed, p, q, a, b) for m in [FlightMonitor(5)] for _ in range(n)][-1]  # noqa: E731
+    assert check() is None
+    assert check(armed=False) == 'crashed'
+    assert check(p=(0.0, 2.0, -10.0)) == 'crashed'  # fell
+    assert check(q=(0.0, 1.0, 0.0, 0.0)) == 'crashed'  # upside down
+    assert check(n=6) is None and check(n=8) == 'stuck'
+    m = FlightMonitor(5)  # slow progress is progress
+    assert all(m.check(True, (0.0, y / 5, -20.0), up, a, b) is None for y in range(25))
+    assert m.check(True, a, up, None, None) is None  # planning: waits as long as it likes

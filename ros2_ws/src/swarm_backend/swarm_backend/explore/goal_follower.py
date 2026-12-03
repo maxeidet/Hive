@@ -83,6 +83,40 @@ def carrot(start: Point, goal: Point, position: Point, lead: float) -> Point:
     return tuple(s + (g - s) * t for s, g in zip(start, goal))
 
 
+class FlightMonitor:
+    """Tells from the drone's state, once per step, when it has crashed or is stuck."""
+
+    MAX_TILT = math.radians(70.0)
+    MAX_SINK = 4.0  # metres below both ends of the leg it flies
+    CLOSER = 0.5  # metres nearer its goal that count as progress
+
+    def __init__(self, stuck_steps: int):
+        self.stuck_steps = stuck_steps
+        self._goal: Point | None = None
+        self._best = math.inf
+        self._waited = 0
+
+    def check(self, armed: bool, position: Point, attitude: Quaternion, start: Point | None,
+              goal: Point | None) -> str | None:
+        """'crashed', 'stuck' or None. All NED; `goal` is None between goals."""
+        if not armed:
+            return 'crashed'
+        _, x, y, _ = attitude
+        if math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * (x * x + y * y)))) > self.MAX_TILT:
+            return 'crashed'
+        if goal is None:
+            self._goal = None
+            return None
+        if start is not None and position[2] > max(start[2], goal[2]) + self.MAX_SINK:
+            return 'crashed'
+        left = math.dist(position, goal)
+        if goal != self._goal or left < self._best - self.CLOSER:
+            self._goal, self._best, self._waited = goal, left, 0
+            return None
+        self._waited += 1
+        return 'stuck' if self._waited > self.stuck_steps else None
+
+
 class GoalFollower:
     """Flies `drone` to one DAEP goal at a time.
 
@@ -98,18 +132,23 @@ class GoalFollower:
 
     def __init__(self, drone, position_tolerance: float = 0.3,
                  yaw_tolerance: float = math.radians(10.0), lead: float = 1.0,
-                 turn_step: float = math.radians(30.0)):
+                 turn_step: float = math.radians(30.0), hold_yaw: bool = False,
+                 settle_steps: int = 0):
         self.drone = drone
         self.position_tolerance = position_tolerance
         self.yaw_tolerance = yaw_tolerance
         self.lead = lead
         self.turn_step = turn_step
+        self.settle_steps = settle_steps  # steps to wait at each goal, for a steady scan
+        self._settled = 0
+        self.hold_yaw = hold_yaw  # the sensor sees all around: never turn
         self.uuid: str | None = None  # the goal being flown
         self.done_uuid: str | None = None  # the last goal reached
         self._start: Point | None = None  # NED
         self._goal: Point | None = None  # NED
         self._yaw = 0.0  # NED, the yaw setpoint
         self._yaw_steps_left = 0
+        self._held_yaw: float | None = None  # with hold_yaw: the yaw at the first goal
 
     def on_goal(self, uuid: str, enu: Point, enu_yaw: float, initial_motion: bool = False) -> str:
         """NEW when this starts a goal, ACTIVE when it is the one being flown, DONE when it
@@ -122,8 +161,15 @@ class GoalFollower:
         if d.position is None or d.attitude is None:
             return IGNORED
         self.uuid = uuid
+        self._settled = 0
         self._start = d.position
-        if initial_motion:
+        if self.hold_yaw:
+            self._goal = d.position if initial_motion else enu_to_ned(enu)
+            self._yaw_steps_left = 1
+            if self._held_yaw is None:
+                self._held_yaw = roll_pitch_yaw(d.attitude)[2]
+            self._yaw = self._held_yaw
+        elif initial_motion:
             # DAEP's own position for this goal is meant for a TurtleBot leaving its dock.
             self._goal = d.position
             self._yaw_steps_left = round(2.0 * math.pi / self.turn_step)
@@ -134,12 +180,21 @@ class GoalFollower:
             self._yaw = swap_yaw(enu_yaw)
         return NEW
 
+    @property
+    def leg(self) -> tuple[Point | None, Point | None]:
+        """Start and goal (NED) of the goal being flown, (None, None) between goals."""
+        return (None, None) if self.uuid is None else (self._start, self._goal)
+
     def step(self) -> bool:
         if self.uuid is None:
             return False
         d = self.drone
         if (math.dist(d.position, self._goal) < self.position_tolerance
                 and abs(wrap(roll_pitch_yaw(d.attitude)[2] - self._yaw)) < self.yaw_tolerance):
+            if self._yaw_steps_left == 1 and self._settled < self.settle_steps:
+                self._settled += 1
+                d.set_position(*self._goal, yaw=self._yaw)
+                return False
             self._yaw_steps_left -= 1
             if self._yaw_steps_left == 0:
                 self.done_uuid, self.uuid = self.uuid, None

@@ -206,6 +206,23 @@ TREE_TYPES = {
     "oak": ("oak_tree.dae", "oak_branch.png", "oak_bark.png", 5.0, 6.5, 0.2),
 }
 
+# Kollisionscylindrar nerifrån och upp: (från, till, radie), allt per skala. Mätt på meshen.
+# Högst två per träd: med tre gick simuleringen i 0,63x realtid och med fyra i 0,4x.
+TREE_SOLIDS = {
+    "pine": [(0, 3.0, 0.45), (3.0, 4.5, 0.2)],
+    "oak": [(0, 2.6, 0.3), (2.6, 4.9, 1.75)],
+}
+
+# Gles skog söder om vägen: cirklar (x, y, radie) där bara en del av träden får stå kvar.
+SPARSE_WOODS = [(-45, -75, 22), (12, -82, 24), (62, -68, 20)]
+SPARSE_KEEP = 0.2
+sparse_rng = random.Random(7)  # egen slump, så resten av världen blir som förut
+
+
+def thinned_out(x, y):
+    in_sparse = any(math.hypot(x - sx, y - sy) < r for sx, sy, r in SPARSE_WOODS)
+    return in_sparse and sparse_rng.random() > SPARSE_KEEP
+
 
 def add_tree(m, kind, x, y, s, yaw):
     mesh, leaf, bark, crown_r, height, trunk_r = TREE_TYPES[kind]
@@ -218,13 +235,13 @@ def add_tree(m, kind, x, y, s, yaw):
             f"<material>{extra}<diffuse>1 1 1</diffuse><pbr><metal><albedo_map>{TREES}/{tex}</albedo_map>"
             f"</metal></pbr></material><cast_shadows>false</cast_shadows></visual>"
         )
-    # Förenklad kollision: stam + smal cylinder genom kronan
-    h = height * s
-    cr = crown_r * s * 0.35
-    m.parts.append(
-        f'<collision name="c{m.n}"><pose>{pose(x, y, h / 2, 0, 0, 0)}</pose>'
-        f"<geometry>{geom('cyl', max(trunk_r * s, cr), h)}</geometry></collision>"
-    )
+    # Förenklad kollision: staplade cylindrar som ligger inuti kronan på varje höjd. En enda
+    # cylinder är solid där det inte finns några löv, och det kan ingen lidar eller kamera se.
+    for k, (z0, z1, r) in enumerate(TREE_SOLIDS[kind], 1):
+        m.parts.append(
+            f'<collision name="c{m.n}_{k}"><pose>{pose(x, y, (z0 + z1) / 2 * s, 0, 0, 0)}</pose>'
+            f"<geometry>{geom('cyl', r * s, (z1 - z0) * s)}</geometry></collision>"
+        )
 
 
 def zone_clearance(x, y):
@@ -244,6 +261,7 @@ CELL = 40.0
 forests = {}
 grid = {}
 placed = 0
+removed = 0
 tries = 0
 while placed < TREE_TARGET and tries < 200000:
     tries += 1
@@ -278,8 +296,12 @@ while placed < TREE_TARGET and tries < 200000:
     key = (int(x // CELL), int(y // CELL))
     if key not in forests:
         forests[key] = Model(f"forest_{len(forests)}")
-    add_tree(forests[key], kind, x, y, s, rng.uniform(0, 2 * math.pi))
-models.extend(forests.values())
+    yaw = rng.uniform(0, 2 * math.pi)
+    if thinned_out(x, y):
+        removed += 1
+        continue
+    add_tree(forests[key], kind, x, y, s, yaw)
+models.extend(m for m in forests.values() if m.parts)
 
 # ----------------------------------------------------------------------------
 # Markvegetation: blåbärsris, granitblock, fallna stockar
@@ -620,4 +642,4 @@ FOOTER = """
 """
 
 OUT.write_text(HEADER + "".join(m.sdf() for m in models) + FOOTER)
-print(f"Wrote {OUT} ({placed} trees, {sum(m.n for m in models)} parts)")
+print(f"Wrote {OUT} ({placed - removed} trees, {sum(m.n for m in models)} parts)")

@@ -3,8 +3,8 @@
 
     # PX4 x500 with the OakD-Lite depth camera (gz_x500_depth), flown through Hive's DAEP bridge.
     # Based on granso_exploration.yaml (M100). The map comes from Hive's octomap_server
-    # (swarm_backend/mapping.py: 0.1 m voxels, 8 m range), so the octomap values below
-    # must match its arguments. Launch: daep_exploration.launch.py in Hive's swarm_backend.
+    # (swarm_backend/mapping.py). The launch file replaces resolution, raycast/dr and
+    # aep/gain/r_max below with the values that map is built with. Launch: daep_exploration.launch.py in Hive's swarm_backend.
     
     # Camera field of view and sensor range
     camera/horizontal_fov: 73.0 # degrees, the whole FOV (OakD-Lite depth: 1.274 rad)
@@ -59,7 +59,7 @@
     
     # -- Sampling and Normalization
     z_offset: 0.0  #NOT USED
-    aep/tree/extension_range: 1.0  # Extension of RRT (We always normalize to this)
+    aep/tree/extension_range: 2.0  # Extension of RRT (We always normalize to this)
     aep/tree/max_sampling_radius: 10.0  # Maximum sampling radius around the robot
     
     # -- First check (gain enough coverage)
@@ -139,7 +139,7 @@
     # Drone parameters (Used for the DAEP-agent)
     drone_height: 0.1 #NOT USED, see System/bbx/z
     drone_width: 0.4  #NOT USSED, see System/bbx/x
-    drone_linear_velocity: 1.0 #m/s, px4_bridge.py --lead 1 flies at about this speed
+    drone_linear_velocity: 2.0 #m/s, the bridge with --lead 2 flies at about this speed
     drone_angular_velocity: 1.0 #rad/s
     rotating_while_walking: true # If true, the robot can rotate while walking (spot can do this), impacts time estimation
 

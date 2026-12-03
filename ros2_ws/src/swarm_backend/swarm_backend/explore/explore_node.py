@@ -37,7 +37,10 @@ from std_msgs.msg import String
 from swarm_backend.explore.area import (
     COMMAND_TOPIC, DONE, EXPLORING, FAILED, FINISHED, LANDING, STARTING, STATUS_TOPIC, STOPPED,
     STOPPING, Command, Progress, Status, last_coverage, parse_command)
+from swarm_backend.explore.memlog import log_memory
+from swarm_backend.mapping import explore_range, sees_all_around
 from swarm_backend.runner import spinning
+from swarm_backend.sim.sensor_view import find_drone, gz_topics
 
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 # For the bridge to fly the drone back and land it when the launch is stopped; a little more
@@ -49,7 +52,7 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
 
 
 class ExploreNode:
-    def __init__(self, node: Node, drone_id: int, map_range: float, workdir: Path):
+    def __init__(self, node: Node, drone_id: int, map_range: float | None, workdir: Path):
         self.node, self.log = node, node.get_logger()
         self.drone_id, self.map_range, self.workdir = drone_id, map_range, workdir
         self.progress = Progress()
@@ -76,11 +79,26 @@ class ExploreNode:
         else:
             self.stop()
 
+    def _sensor_args(self) -> list[str]:
+        """Launch arguments that suit the drone in Gazebo: --map-range (or the model's) and
+        whether it sees all around."""
+        try:
+            drone = find_drone(gz_topics(), self.drone_id)
+        except (OSError, subprocess.SubprocessError):
+            drone = None
+        model = drone.model if drone else None
+        map_range = explore_range(model) if self.map_range is None else self.map_range
+        return [f'map_range:={map_range:g}', f'all_around:={str(sees_all_around(model)).lower()}']
+
     def start(self, command: Command) -> None:
+        sensor_args = self._sensor_args()
         with self._lock:
             status = self.progress.status
             if status.state not in FINISHED:
                 self._set_locked(detail='Busy: stop the current exploration first')
+                return
+            if self.proc is not None and self.proc.poll() is None:
+                self._set_locked(detail='Busy: the last drone is still flying home')
                 return
             run = status.run + 1
             self.progress = Progress(Status(STARTING, box=command.box, run=run))
@@ -89,7 +107,7 @@ class ExploreNode:
             (data / old).unlink(missing_ok=True)
         cmd = ['ros2', 'launch', 'swarm_backend', 'daep_exploration.launch.py',
                *command.box.launch_args(), f'drone_id:={self.drone_id}',
-               f'map_range:={self.map_range:g}']
+               *sensor_args]
         self.log.info(f'Run {run}: {" ".join(cmd[4:])}')
         self.proc = subprocess.Popen(
             cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -111,16 +129,32 @@ class ExploreNode:
     # --- following the launch ----------------------------------------------
 
     def _read(self, proc: subprocess.Popen, run: int) -> None:
-        with open(f'/tmp/explore_run_{run}.log', 'w') as log:
+        data = self.workdir / 'data'
+        data.mkdir(exist_ok=True)
+        threading.Thread(target=log_memory, daemon=True,
+                         args=(data / 'memory.csv', lambda: proc.poll() is None)).start()
+        # Also in data/, which stays when the container is removed.
+        with open(f'/tmp/explore_run_{run}.log', 'w', buffering=1) as log, \
+                open(data / 'explore_run.log', 'w', buffering=1) as kept:
+            interrupted = False
             for raw in proc.stdout:
                 line = ANSI.sub('', raw)
                 log.write(line)
+                kept.write(line)
                 with self._lock:
                     self.progress.line(line)
                     done = self.progress.finished_flying
+                    failed = self.progress.status.state == FAILED
+                    home = failed and (self.progress.return_now or self.progress.landed)
                     if done:
-                        self.progress.status = replace(self.progress.status, state=DONE,
-                                                       detail='Map saved, drone landed')
+                        failure = self.progress.failure
+                        self.progress.status = replace(
+                            self.progress.status, state=FAILED if failure else DONE,
+                            detail=failure or 'Map saved, drone landed')
+                if home and not interrupted and not done:
+                    interrupted = True
+                    self.log.error('A node stopped: bringing the drone home')
+                    self._interrupt()
                 if done:
                     self.log.info(f'Run {run} done: {self.progress.status.map_path}')
                     self._interrupt()  # DAEP's nodes keep running otherwise
@@ -200,9 +234,9 @@ def other_explore_node(node: Node, wait_s: float = DISCOVERY_S) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--id', type=int, default=0, help='PX4 instance of the mapping drone')
-    parser.add_argument('--map-range', type=float, default=18.0,
+    parser.add_argument('--map-range', type=float, default=None,
                         help='metres the map takes points from the sensor (and DAEP counts gain '
-                             'to), default 18 as in scenarios/explore_areas.sh: the operator UI '
+                             'to), default by drone model: 18, 30 with x500_depth_down, 24 with x500_lidar_360. The operator UI '
                              'sends areas flown at 23 m (explore/area.py UI_ALT), and with 8 m the '
                              'drone hardly sees below the tree tops, so DAEP stops at ~10 %%. The '
                              'depth camera sees 19.1 m, the 3D lidar 100 m')

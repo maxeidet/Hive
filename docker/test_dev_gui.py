@@ -208,6 +208,8 @@ def test_camera_drones_from_gz_topics():
     found = dev_gui.camera_drones(topics)
     assert [(d['id'], d['model'], d['cameras']) for d in found] == [
         (1, 'x500_gimbal', ['camera']), (2, 'x500_gimbal', ['camera']), (5, 'x500_depth', ['depth_camera'])]
+    down = dev_gui.camera_drones('/world/w/model/x500_depth_down_0/pose/info\n/depth_camera\n')
+    assert [d['model'] for d in down] == ['x500_depth_down']
     assert dev_gui.camera_drones('/clock\n') == []
 
 

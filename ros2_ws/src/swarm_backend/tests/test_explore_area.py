@@ -52,7 +52,7 @@ def test_the_operator_uis_map_area_becomes_a_command():
     assert circle.kind == 'start' and circle.box.center == (13.5, -14.0)
     assert circle.box.half == (7.0, 7.0)
     # Above the trees on the way there, whatever is below the area.
-    assert (circle.box.alt, circle.box.z_min, circle.box.z_max) == (23.0, 2.0, 24.0)
+    assert (circle.box.alt, circle.box.z_min, circle.box.z_max) == (23.0, 0.5, 24.0)
     polygon = parse_command(area_command(points=((0.0, -4.0), (10.0, 2.0), (0.0, 8.0))))
     assert polygon.box.center == (2.0, 5.0) and polygon.box.half == (6.0, 5.0)
     assert parse_command(area_command()).kind == 'stop'  # cleared
@@ -117,3 +117,32 @@ def test_status_json_and_coverage():
     csv = 'Time, Coverage (m3), Coverage (%), Free\n0, 0, 0, 0\n15.2, 280.4, 77.887, 280\n'
     assert last_coverage(csv) == 77.9
     assert last_coverage('Time, Coverage (m3), Coverage (%)\n') is None
+
+
+def test_a_node_dying_in_flight_brings_the_drone_home():
+    died = '[ERROR] [rrt-5]: process has died [pid 1, exit code -9, cmd ...]'
+    flying, landing = Progress(Status(state=EXPLORING)), Progress(Status(state=LANDING))
+    flying.line(died)
+    landing.line(died)
+    assert flying.return_now and not landing.return_now  # a 2nd signal would land it in the trees
+    landing.line(RUN[-1])
+    assert landing.landed and landing.status.state == FAILED
+
+
+def test_a_run_that_ends_early_lands_but_is_no_success():
+    p = Progress(Status(state=EXPLORING))
+    p.line('[rpl_exploration-7] [ERROR] [4.0] [daep.rpl_exploration]: Exploration ended early: '
+           'nowhere to fly to at 4.5 % coverage, 0 rounds flown')
+    assert p.status.state == LANDING and not p.return_now
+    for line in RUN[4:]:
+        p.line(line)
+    assert p.finished_flying and '4.5 %' in p.failure
+
+
+def test_a_crash_ends_the_run_even_if_the_drone_stays_armed():
+    p = Progress(Status(state=EXPLORING))
+    p.line('[daep_bridge-8] [ERROR] [4.0] [daep.px4_bridge]: Exploration ended early: the drone crashed at (54.4, 18.8, 3.0) m')
+    p.line(RUN[5])
+    assert not p.finished_flying
+    p.line('[INFO] [daep_bridge-8]: process has finished cleanly [pid 7]')
+    assert p.finished_flying and 'crashed' in p.failure

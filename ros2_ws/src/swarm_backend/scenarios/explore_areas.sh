@@ -6,8 +6,8 @@
 # time, so every area adds to it; after each area it is saved as ros2_ws/data/map.bt (the
 # whole map so far) and copied to data/explore_area_N.bt.
 #
-# Start the container (drone with a depth camera or lidar), then the map at DAEP's resolution
-# (0.1 m, raycast/dr in DAEP's px4_exploration.yaml) and the range used here:
+# Start the container (drone with a depth camera or lidar), then the map (its default voxel
+# size is the one the launch gives DAEP) and the range used here:
 #   ./mount-backend.sh map 0 --max-range 18
 #   scenarios/explore_areas.sh                       all areas of hive_base_forest.txt
 #   scenarios/explore_areas.sh FILE 5                FILE, starting at its 5th area
@@ -48,7 +48,7 @@ docker ps --format '{{.Names}}' | grep -qx "$CONTAINER" || {
 inside "ros2 pkg prefix daep >/dev/null 2>&1" || {
   echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
 inside "pgrep -af '[o]ctomap_server_node' | grep -q 'resolution:=0.1 '" || {
-  echo "Start the map first, at DAEP's 0.1 m resolution: ./mount-backend.sh map 0 --max-range $MAP_RANGE"; exit 1; }
+  echo "Start the map first: ./mount-backend.sh map 0 --max-range $MAP_RANGE"; exit 1; }
 inside "colcon build --symlink-install --packages-select swarm_backend >/dev/null" || exit 1
 
 stopping=0

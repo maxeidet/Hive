@@ -39,6 +39,18 @@ MODEL_TOPIC = re.compile(r'^/world/(?P<world>[^/]+)/model/(?P<model>[^/]+)_(?P<i
 DEPTH_MODEL = 'x500_depth'
 DEPTH_TOPIC = '/depth_camera'
 DEPTH_FRAME = 'camera_link'
+# Our x500_depth_down (worlds/models) has that camera and a second one, straight down.
+DEPTH_DOWN_MODEL = 'x500_depth_down'
+DEPTH_CAMERAS = {  # model -> (sensor name, gz topic, frame) of its depth cameras
+    DEPTH_MODEL: [('depth_camera', DEPTH_TOPIC, DEPTH_FRAME)],
+    DEPTH_DOWN_MODEL: [('depth_camera', DEPTH_TOPIC, DEPTH_FRAME),
+                       ('depth_camera_down', '/depth_camera_down', 'camera_down_link')],
+}
+
+# Our x500_lidar_360 (worlds/models): its scan, (min, max) angles in radians. Where a ray hits
+# nothing Gazebo gives no direction, so whoever needs one takes it from here.
+LIDAR_360_MODEL = 'x500_lidar_360'
+LIDAR_SCANS = {LIDAR_360_MODEL: {'horizontal': (-3.14159, 3.14159), 'vertical': (-1.5708, 1.0472)}}
 
 WORLD_FRAME = 'world'
 BODY_FRAME = 'base_link'
@@ -111,16 +123,11 @@ def find_sensors(gz_topics: list[str], drone_id: int) -> list[Sensor]:
             frame=match['link'],
         ))
     drone = find_drone(gz_topics, drone_id)
-    if drone is not None and drone.model == DEPTH_MODEL:
-        for gz_topic, kind in ((DEPTH_TOPIC, 'image'), (f'{DEPTH_TOPIC}/points', 'points')):
+    for name, depth_topic, frame in DEPTH_CAMERAS.get(drone.model if drone else None, []):
+        for gz_topic, kind in ((depth_topic, 'image'), (f'{depth_topic}/points', 'points')):
             if gz_topic in gz_topics:
-                sensors.append(Sensor(
-                    name='depth_camera',
-                    kind=kind,
-                    gz_topic=gz_topic,
-                    ros_topic=f'{prefix}/depth_camera/{kind}',
-                    frame=DEPTH_FRAME,
-                ))
+                sensors.append(Sensor(name=name, kind=kind, gz_topic=gz_topic,
+                                      ros_topic=f'{prefix}/{name}/{kind}', frame=frame))
     return sensors
 
 
@@ -172,6 +179,12 @@ def detection_debug_topic(drone_id: int) -> str:
     with the boxes drawn on: /<namespace>/detection/debug (live.offset_topic)."""
     ns = default_namespace(drone_id)
     return f'/{ns}/detection/debug' if ns else '/detection/debug'
+
+
+def view_detection_topic(drone: Drone) -> str | None:
+    """The detector's picture for `view` to show instead of the raw camera. None for the
+    mapping drone: no detector runs on it, so its camera would stay hidden."""
+    return None if drone.model == LIDAR_360_MODEL else detection_debug_topic(drone.id)
 
 
 def rviz_config(template: dict, sensors: list[Sensor], detection_topic: str | None = None) -> dict:
@@ -253,7 +266,8 @@ def stop_bridge(bridge: subprocess.Popen, timeout: float = 5.0) -> None:
 class TFPublisher:
     """Republishes the drone's transforms from Gazebo's pose stream as ROS TF."""
 
-    def __init__(self, drone: Drone, frames: list[str], tf_topic: str):
+    def __init__(self, drone: Drone, frames: list[str], tf_topic: str, on_pose=None):
+        """`on_pose(sim time, position, (qx, qy, qz, qw))` gets each pose of the drone."""
         import rclpy
         from gz.msgs10.pose_v_pb2 import Pose_V
         from gz.transport13 import Node as GzNode
@@ -262,6 +276,7 @@ class TFPublisher:
         rclpy.init()
         self._node = rclpy.create_node(f'sensor_view_{drone.id}')
         self._pub = self._node.create_publisher(TFMessage, tf_topic, 10)
+        self._on_pose = on_pose
         self._drone = drone
         self._frames = frames
         self._last = 0.0
@@ -289,6 +304,9 @@ class TFPublisher:
         poses = [(p.name, p.id, (p.position.x, p.position.y, p.position.z),
                   (p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w))
                  for p in msg.pose]
+        own = next((p for p in poses if p[0] == self._drone.name), None)
+        if own is not None and self._on_pose is not None:
+            self._on_pose(msg.header.stamp.sec + msg.header.stamp.nsec / 1e9, own[2], own[3])
         out = TFMessage()
         for parent, child, (x, y, z), (qx, qy, qz, qw) in drone_transforms(
                 poses, self._drone.name, self._frames):
@@ -334,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     ns = f'/sensor_view_{args.id}'
     rviz_file = Path(f'/tmp/sensors_{args.id}.rviz')
     template = yaml.safe_load(args.rviz.read_text())
-    detection = detection_debug_topic(args.id)
+    detection = view_detection_topic(drone)
     rviz_file.write_text(yaml.safe_dump(rviz_config(template, sensors, detection), sort_keys=False))
 
     print(f'Drone {args.id} ({drone.name}):')
@@ -342,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'  {sensor.name:14} {sensor.gz_topic}\n  {"":14} -> {sensor.ros_topic}')
     if not sensors:
         print('  no camera or lidar; RViz shows where the drone is')
-    if any(s.kind == 'image' for s in sensors):
+    if detection and any(s.kind == 'image' for s in sensors):
         print(f'  detection      {detection} (the detector\'s boxes, while one runs on this drone)')
     if drone.model == DEPTH_MODEL:
         print(f'  Note: every {DEPTH_MODEL} drone publishes its depth image on the same '
