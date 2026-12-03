@@ -392,3 +392,58 @@ def test_a_hostile_that_inherits_a_friendly_track_is_released():
         assert live.friendly == {1: 0}
     live._mark_friendlies([track], camera, axes, t + 0.05)
     assert live.friendly == {}
+
+
+# --- the debug image: drawn only when it is used ------------------------------------
+
+def debug_detector(subscribers, save=None, last_save=0.0):
+    """A LiveDetector with just what _debug_and_save needs: a fake debug publisher with
+    `subscribers` subscriptions, and annotate counted."""
+    from types import SimpleNamespace
+
+    from swarm_backend.detect.live import LiveDetector
+
+    live = LiveDetector.__new__(LiveDetector)
+    live.sent = []
+    live._debug_pub = SimpleNamespace(get_subscription_count=lambda: subscribers,
+                                      publish=live.sent.append)
+    live._Image = SimpleNamespace
+    live.save, live.save_every, live._last_save = save, 1.0, last_save
+    return live
+
+
+def debug_call(live, monkeypatch, stamp=10.0):
+    import numpy as np
+
+    import swarm_backend.detect.live as live_module
+
+    drawn = []
+    monkeypatch.setattr(live_module, 'annotate', lambda img, result: drawn.append(1) or img)
+    img = np.zeros((4, 6, 3), np.uint8)
+    live._debug_and_save(camera_message(), img, None, stamp)
+    return drawn
+
+
+def camera_message():
+    from types import SimpleNamespace
+    return SimpleNamespace(header='the camera image header')
+
+
+def test_no_viewer_no_save_draws_and_sends_nothing(monkeypatch):
+    live = debug_detector(subscribers=0)
+    assert debug_call(live, monkeypatch) == [] and live.sent == []
+
+
+def test_a_viewer_gets_the_annotated_image(monkeypatch):
+    live = debug_detector(subscribers=1)
+    assert debug_call(live, monkeypatch) == [1]
+    (msg,) = live.sent
+    assert (msg.height, msg.width, msg.encoding, msg.step) == (4, 6, 'rgb8', 18)
+    assert msg.header == 'the camera image header' and len(msg.data) == 4 * 6 * 3
+
+
+def test_save_draws_without_a_viewer_and_only_when_due(monkeypatch, tmp_path):
+    live = debug_detector(subscribers=0, save=tmp_path, last_save=9.5)
+    assert debug_call(live, monkeypatch, stamp=10.0) == []  # not due: 0.5 s < save_every
+    assert debug_call(live, monkeypatch, stamp=11.0) == [1]
+    assert live.sent == [] and len(list(tmp_path.glob('*_boxes.png'))) == 1

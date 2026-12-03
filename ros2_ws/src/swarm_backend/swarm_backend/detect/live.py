@@ -643,21 +643,31 @@ class LiveDetector:
                         None if self.lock is None else self.lock.locked_id, event, birds,
                         airframe=own, friendly=dict(self.friendly))
 
-        out = annotate(img, result)
-        debug = self._Image()
-        debug.header = msg.header
-        debug.height, debug.width = out.shape[:2]
-        debug.encoding, debug.step = 'rgb8', out.shape[1] * 3
-        debug.data = out.tobytes()
-        self._debug_pub.publish(debug)
+        self._debug_and_save(msg, img, result, stamp)
+        if self.on_result is not None:
+            self.on_result(result)
 
-        if self.save and stamp - self._last_save >= self.save_every:
+    def _debug_and_save(self, msg, img: np.ndarray, result: 'Result', stamp: float) -> None:
+        """Publish the image with the boxes drawn on (detection/debug), and write it with
+        --save. The drawing (about 2.8 MB at 1280x720, 20 times a second) is only done
+        when something uses it: a viewer subscribed to the debug topic (sensor_view, rqt,
+        RViz: it gets the next image the moment it subscribes) or a --save that is due."""
+        watched = self._debug_pub.get_subscription_count() > 0
+        saving = bool(self.save) and stamp - self._last_save >= self.save_every
+        out = annotate(img, result) if watched or saving else None
+        if watched:
+            debug = self._Image()
+            debug.header = msg.header
+            debug.height, debug.width = out.shape[:2]
+            debug.encoding, debug.step = 'rgb8', out.shape[1] * 3
+            debug.data = out.tobytes()
+            self._debug_pub.publish(debug)
+
+        if saving:
             name = f'{stamp:010.2f}'
             cv2.imwrite(str(self.save / f'{name}.png'), np.ascontiguousarray(img[..., ::-1]))
             cv2.imwrite(str(self.save / f'{name}_boxes.png'), out[..., ::-1])
             self._last_save = stamp
-        if self.on_result is not None:
-            self.on_result(result)
 
     def _byte_track(self, boxes: list[Detection], camera: CameraModel, axes: Axes | None,
                     stamp: float | None = None):
