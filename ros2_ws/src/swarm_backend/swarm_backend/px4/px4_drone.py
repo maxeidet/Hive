@@ -66,6 +66,12 @@ TOUCHDOWN_SPEED_MS = 0.2
 TOUCHDOWN_TIME_S = 3.0
 
 
+def acked_to_us(ack) -> bool:
+    """Whether a command ack answers one of our commands. PX4 addresses an ack to the
+    command's sender; its own commands (the navigator's, in a failsafe) are acked to it."""
+    return ack.target_system in (0, messages.SOURCE_SYSTEM)
+
+
 class PX4Drone(Drone):
     """Streams the offboard heartbeat and the current setpoint, and turns the
     arm/offboard/land requests into VehicleCommands that are repeated until PX4's
@@ -277,12 +283,20 @@ class PX4Drone(Drone):
         if name is None:
             return
         accepted = msg.result == VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED
-        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW and accepted:
-            self._want_gimbal = None
-            if self._gimbal_aim is not None:
-                return  # streamed several times a second; not worth a log line each
-        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_CONFIGURE and accepted:
-            self._gimbal_controlled = True
+        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW:
+            if accepted:
+                self._want_gimbal = None
+                if self._gimbal_aim is not None:
+                    return  # streamed several times a second; not worth a log line each
+            else:
+                # Someone else has the gimbal now: PX4's navigator takes it for a failsafe
+                # (RTL) and hands it to nobody after. Take it back on the next tick.
+                self._gimbal_controlled = False
+        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_CONFIGURE:
+            if not acked_to_us(msg):
+                return  # PX4's own (the navigator's), not ours
+            if accepted:
+                self._gimbal_controlled = True
         result = ACK_RESULTS.get(msg.result, f'result {msg.result}')
         if msg.result == VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED:
             self._log.info(f'PX4 {result} the {name} command')
