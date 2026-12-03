@@ -59,7 +59,7 @@ def all_around_overrides(view_range: float) -> dict:
             'zero_gain_ratio': STOP_GAIN_M3 / view_m3,
             'add_to_frontier_ratio': FRONTIER_GAIN_M3 / view_m3,
             'reeval_ratio': FRONTIER_GAIN_M3 / view_m3,
-            'coverage_threshold': 35.0, 'coverage_min_iterations': 15,
+            'coverage_threshold': 85.0, 'coverage_min_iterations': 15,
             'coverage_stall_rounds': 20}
 
 
