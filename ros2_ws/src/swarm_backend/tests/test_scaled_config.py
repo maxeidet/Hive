@@ -60,6 +60,11 @@ def test_six_hostiles_parked_in_the_camp_apart_from_each_other(config):
     assert min(math.dist(a, b) for i, a in enumerate(parked) for b in parked[i + 1:]) >= 4.0
 
 
+def test_the_hostiles_are_the_camera_free_hostile_model():
+    raw = {d['id']: d.get('model') for d in yaml.safe_load(SCALED.read_text())['drones']}
+    assert {raw[i] for i in load_config(SCALED).hostile_ids} == {'gz_x500_hostile'}
+
+
 def test_everything_but_the_drones_and_the_arc_is_surveillance_yaml(config):
     base = load_config(SURVEILLANCE)
     same = lambda a, b, *skip: {k: v for k, v in vars(a).items() if k not in skip} == {  # noqa: E731

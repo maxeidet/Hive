@@ -87,6 +87,21 @@ def copy_model(models: Path, source: str, target: str) -> Path:
     return dest
 
 
+def cameras_in(models: Path, model: str, seen: set | None = None) -> list[str]:
+    """The camera sensors of a model, its includes (model://...) followed."""
+    seen = set() if seen is None else seen
+    if model in seen or not (models / model / 'model.sdf').is_file():
+        return []
+    seen.add(model)
+    root = ET.fromstring((models / model / 'model.sdf').read_text())
+    found = [f'{model}/{s.get("name")}' for s in root.iter('sensor') if s.get('type') == 'camera']
+    for uri in root.iter('uri'):
+        text = (uri.text or '').strip()
+        if text.startswith('model://') and '/' not in text[len('model://'):]:
+            found += cameras_in(models, text[len('model://'):], seen)
+    return found
+
+
 def with_camera_rate(sdf_text: str, model: str, rate_hz: float) -> str:
     """The gimbal model renamed `model`, its camera sensor's update_rate set to rate_hz."""
     root = ET.fromstring(sdf_text)
@@ -129,6 +144,10 @@ def main(argv: list[str]) -> int:
     hostile = copy_model(models, 'x500', HOSTILE) / 'model.sdf'
     hostile.write_text(rename_model(hostile.read_text(), 'x500', HOSTILE))
     print(f'{HOSTILE}: x500 with {n} collisions in the hostile group ({HOSTILE_BITMASK})')
+    # No camera on a hostile drone: nobody reads it, and every camera costs Gazebo a render.
+    cameras = cameras_in(models, HOSTILE)
+    if cameras:
+        raise SystemExit(f'{HOSTILE} has cameras ({", ".join(cameras)}): it must have none')
 
     # After the friendly bitmask, so the copy is friendly too. Its meshes stay
     # model://gimbal/meshes/..., the original's.
