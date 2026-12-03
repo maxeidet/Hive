@@ -92,13 +92,17 @@
 #                                      explores the box X,Y +- RADIUS, saves ros2_ws/data/map.bt
 #                                      and lands when done. Without X,Y: the box in DAEP's
 #                                      px4_exploration.yaml around the start point. Needs the
-#                                      private DAEP forks in ros2_ws/src, built once with
-#                                      colcon build --packages-up-to daep (launch/
-#                                      daep_exploration.launch.py, e.g. explore 13.5,-14 7 alt:=4 z_max:=5)
+#                                      DAEP packages in ros2_ws/src, built with build-daep
+#                                      (launch/daep_exploration.launch.py, e.g. explore 13.5,-14 7 alt:=4 z_max:=5)
 #   ./mount-backend.sh explorenode [args]  waits for areas to map on /explore/command (e.g. from
 #                                      the operator UI's Map area tab) and explores each with DAEP
 #                                      like `explore`; status on /explore/status
 #                                      (swarm_backend/explore/explore_node.py --help)
+#   ./mount-backend.sh build-daep       build DAEP (daep, daep_msgs), optimised. Again after every
+#                                      change to its C++ code or messages. Not while it flies.
+#                                      DAEP_BUILD_TYPE=Debug ./mount-backend.sh build-daep to debug
+#   ./mount-backend.sh mapview [ID]    show the running 3D map (explore, explorenode, map) of drone
+#                                      ID (default 0) as blocks in RViz. Starts no mapping itself
 #   ./mount-backend.sh scanmap [args]  draw the scanned 3D map from above as the operator UI's
 #                                      background map (ui/static/map.png + map.json). Default
 #                                      data/map.bt; --watch 10 redraws the running map every 10 s
@@ -274,6 +278,34 @@ mapping() {
   run "python3 -m swarm_backend.mapping --id $id --rviz $PKG/config/sensors.rviz $*"
 }
 
+build_daep() {
+  # --symlink-install: pig.py imports gp.py, which the CMakeLists does not install, so it is
+  # only found through the symlink to src/. The build type: without one CMake does not
+  # optimise at all. One package and 6 compilers at a time, to leave the computer usable.
+  # Not $SETUP: that would source the workspace this is building.
+  docker exec -it "$CONTAINER" bash -c "
+  if pgrep -x 'aeplanner_node|rpl_exploration|rrt' >/dev/null; then
+    echo 'DAEP is running: stop the exploration before building.'; exit 1
+  fi
+  source /opt/ros/jazzy/setup.bash
+  source /opt/px4_ros2/install/local_setup.bash
+  cd /workspace/ros2_ws || exit 1
+  export MAKEFLAGS=-j6
+  colcon build --symlink-install --executor sequential --packages-up-to daep \
+    --cmake-args -DCMAKE_BUILD_TYPE=${DAEP_BUILD_TYPE:-RelWithDebInfo} \
+    && echo 'DAEP is built. Restart explorenode if it runs.'"
+}
+
+mapview() {
+  local id="${1:-0}" ns="${2:-mapping}"
+  if ! [[ "$id" =~ ^[0-9]+$ && "$ns" =~ ^[A-Za-z0-9_]+$ ]]; then
+    echo "Usage: mapview [ID] [MAP_NS]"; exit 1
+  fi
+  run "sed 's/__MAP_NS__/$ns/' $PKG/config/daep_map.rviz > /tmp/daep_map_$id.rviz
+  echo 'Blocks appear once the mapping has started. Close RViz or press Ctrl-C to stop.'
+  rviz2 -d /tmp/daep_map_$id.rviz --ros-args -p use_sim_time:=true -r /tf:=/mapping_$id/tf -r /tf_static:=/mapping_$id/tf_static -r /clock:=/mapping_$id/clock"
+}
+
 explore() {
   # DAEP exploration (launch/daep_exploration.launch.py), from ros2_ws so data/ lands there.
   local args=""
@@ -281,7 +313,7 @@ explore() {
     args="center:=$1 radius:=${2:-6}"
     shift; [ $# -gt 0 ] && shift
   fi
-  run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Clone the daep and daep_msgs forks into ros2_ws/src, then: colcon build --packages-up-to daep'; exit 1; }
+  run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
   ros2 launch swarm_backend daep_exploration.launch.py $args $*"
 }
 
@@ -463,8 +495,10 @@ case "$cmd" in
   map) mapping "$@" ;;
   maptest) run "python3 $PKG/tests/mapping_test.py --config $CONFIG $*" ;;
   scanmap) run "python3 -m swarm_backend.octomap_snapshot $*" ;;
+  build-daep) build_daep ;;
+  mapview) mapview "$@" ;;
   explore) explore "$@" ;;
-  explorenode) run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Clone the daep and daep_msgs forks into ros2_ws/src, then: colcon build --packages-up-to daep'; exit 1; }
+  explorenode) run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
   python3 -m swarm_backend.explore.explore_node $*" ;;
   predict) run "python3 -m swarm_backend.detect.predict $*" ;;
   snap)

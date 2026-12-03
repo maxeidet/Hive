@@ -5,8 +5,8 @@ lidar), every DAEP node, the bridge (explore/daep_bridge.py), which takes off, f
 goals and lands when the exploration is completed, and explore/save_map.py, which then saves
 the map as data/map.bt. `mount-backend.sh explore` runs it.
 
-DAEP is LiU's private code and not part of Hive: clone the forks daep and daep_msgs into
-ros2_ws/src and build them first (colcon build --packages-up-to daep). PX4 SITL, Gazebo and
+DAEP is LiU's private code, in ros2_ws/src/daep and daep_msgs. Build it first
+(./mount-backend.sh build-daep). PX4 SITL, Gazebo and
 the DDS agent must be running with a depth or lidar drone, e.g.
 `mount-backend.sh restart -m gz_x500_depth`.
 

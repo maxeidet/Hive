@@ -102,6 +102,8 @@ def test_only_one_container_job(tmp_path):
 def test_backend_whitelist_and_no_shell():
     argv, _ = dev_gui.backend_argv({'command': 'spawn', 'args': '3; rm -rf ~'})
     assert argv[1:] == ['spawn', '3;', 'rm', '-rf', '~']  # literal arguments, never a shell
+    for cmd in ('build-daep', 'mapview'):
+        assert dev_gui.backend_argv({'command': cmd})[0][1:] == [cmd]
     with pytest.raises(dev_gui.BadRequest):
         dev_gui.backend_argv({'command': 'rm'})
     with pytest.raises(dev_gui.BadRequest):

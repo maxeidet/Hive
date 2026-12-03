@@ -46,7 +46,7 @@ stop_daep() {
 docker ps --format '{{.Names}}' | grep -qx "$CONTAINER" || {
   echo "Container $CONTAINER is not running. Start it with docker/start-stellar.sh -m gz_x500_depth"; exit 1; }
 inside "ros2 pkg prefix daep >/dev/null 2>&1" || {
-  echo 'DAEP is not built. Clone the daep and daep_msgs forks into ros2_ws/src, then: colcon build --packages-up-to daep'; exit 1; }
+  echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
 inside "pgrep -af '[o]ctomap_server_node' | grep -q 'resolution:=0.1 '" || {
   echo "Start the map first, at DAEP's 0.1 m resolution: ./mount-backend.sh map 0 --max-range $MAP_RANGE"; exit 1; }
 inside "colcon build --symlink-install --packages-select swarm_backend >/dev/null" || exit 1
