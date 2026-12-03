@@ -164,6 +164,9 @@ copy_models() {
   docker exec "$CONTAINER" /workspace/docker/drone-models.sh
 }
 
+# PX4_PARAM_UXRCE_DDS_SYNCT=0: PX4 stamps its ROS messages with its own (simulation) clock.
+# Synced to the wall clock, they jump by ~20 s whenever Gazebo runs slower than real time
+# (PX4's time sync drops slow round trips, then resets): see docs in px4/px4_drone.py.
 start_drone() {
   local id="$1" x="$2" y="$3" z="$4" model="$5"
   echo "Starting drone $id ($model) at Gazebo ($x, $y, $z), log: /tmp/px4_$id.log in the container"
@@ -171,7 +174,7 @@ start_drone() {
   # Models without their own PX4 airframe (our custom ones) fly with the airframe number in
   # worlds/models/<model>/airframe if there is one, else the plain x500 airframe.
   docker exec -dit "$CONTAINER" bash -c "
-    export PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE='$x,$y,$z,0,0,0'
+    export PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE='$x,$y,$z,0,0,0' PX4_PARAM_UXRCE_DDS_SYNCT=0
     ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_$model >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${model#gz_}/airframe 2>/dev/null || echo 4001)
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i $id > /tmp/px4_$id.log 2>&1"
 }
@@ -335,7 +338,7 @@ restart() {
   copy_models
   # Same as the start scripts, but detached: the PX4 shell is not on a terminal.
   docker exec -dit "$CONTAINER" bash -c "
-    export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0
+    export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0 > /tmp/px4_0.log 2>&1"
 
   echo "Waiting for the Gazebo world..."

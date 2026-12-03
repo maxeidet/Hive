@@ -47,6 +47,13 @@ ACK_RESULTS = {
 
 RETRY_PERIOD_S = 1.0  # between repeated arm/offboard/land attempts
 STAMP_JUMP_S = 2.0  # odometry comes at 10+ Hz; a bigger step in its time stamp is a jump
+# PX4's time stamps are its own clock, Gazebo's simulation time in SITL, because every PX4
+# we start has UXRCE_DDS_SYNCT=0 (mount-backend.sh, gazebo_surveillance.Px4Process). With
+# it on (PX4's default) PX4 shifts its stamps to the agent's wall clock, and when Gazebo
+# runs slower than real time the two drift apart: PX4's time sync drops every sample with
+# a round trip over 10 ms (most, under load), so its offset freezes, and after enough
+# far-off samples it resets: stamps fall back to PX4's boot time, then jump ~20 s ahead.
+# Commands we send are unaffected either way: PX4 caps their stamps at its own "now".
 GIMBAL_TRIES = 5  # gimbal commands are re-sent until PX4 acks them, at most this often
 GIMBAL_STREAM_HZ = 5.0  # how often aim_gimbal re-sends pitch/yaw
 STREAM_BEFORE_OFFBOARD_S = 1.0  # PX4 rejects offboard without a live setpoint stream
@@ -210,7 +217,8 @@ class PX4Drone(Drone):
         stamp = msg.timestamp * 1e-6
         if self.stamp is not None and not -0.5 < stamp - self.stamp < STAMP_JUMP_S:
             self._log.warning(f'PX4 clock jumped {stamp - self.stamp:+.1f} s between two '
-                              'odometry messages (time sync?)', throttle_duration_sec=5.0)
+                              'odometry messages (PX4 started with UXRCE_DDS_SYNCT=1? see '
+                              'STAMP_JUMP_S)', throttle_duration_sec=5.0)
         self.stamp = stamp
         if self.clock is not None:
             self.arrived = self.clock()

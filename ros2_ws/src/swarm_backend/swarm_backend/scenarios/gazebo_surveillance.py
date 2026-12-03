@@ -137,6 +137,7 @@ class Px4Process:
         env = dict(self.env)
         env.pop('PX4_GZ_MODEL_POSE', None)
         env['PX4_GZ_MODEL_NAME'] = model_name
+        env['PX4_PARAM_UXRCE_DDS_SYNCT'] = '0'  # its own clock in its stamps (see px4_drone.py)
         log = open(f'/tmp/px4_{self.instance}.log', 'w')
         # -d: no PX4 shell, so it needs no terminal.
         subprocess.Popen(['/usr/local/bin/ros2-entrypoint.sh', 'px4-gazebo', '-i',
