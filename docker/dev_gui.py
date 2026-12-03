@@ -456,6 +456,11 @@ def scaled_argv(req: dict, backend_dir: Path = BACKEND_DIR,
         f' {stagger:g} s apart' if stagger and hostiles > 1 else '')
     if mode == 'batch':
         args = [str(SCALED_BATCH_RUNS), '--setup', setup, *wave]
+        if not sim:  # a fresh Gazebo world for every wave, as the single runs below. A
+            # hostile PX4 restarted late in a long simulation (its clock past ~1000 s) takes
+            # ever longer to start its estimator, then never does: the batch lost every
+            # wave after the first path's eighth.
+            args.append('--restart-each-run')
         title = f'scaled 36 runs, {setup}, {who}'
     else:
         path, altitude = req.get('path'), str(req.get('altitude', '0'))
