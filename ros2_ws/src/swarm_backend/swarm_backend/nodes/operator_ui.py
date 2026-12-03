@@ -38,7 +38,9 @@ WORLD_POLL_S = 5.0  # how often to check which world runs (it changes on mount-b
 class DroneMonitor:
     """Read-only view of one PX4 drone: odometry, status, gimbal and its detections."""
 
-    def __init__(self, node, config: DroneConfig):
+    def __init__(self, node, config: DroneConfig, hostile: bool = False):
+        """`hostile`: a hostile drone of the simulation. It has no gimbal, detector or attack
+        node, so only its PX4 position and status are subscribed to."""
         from geometry_msgs.msg import PointStamped
         from std_msgs.msg import String
         from px4_msgs.msg import (GimbalDeviceAttitudeStatus, VehicleLocalPosition,
@@ -75,6 +77,8 @@ class DroneMonitor:
                                  PX4_OUT_QOS)
         node.create_subscription(VehicleLocalPosition, topics.vehicle_local_position,
                                  self._on_local_position, PX4_OUT_QOS)
+        if hostile:
+            return
         node.create_subscription(GimbalDeviceAttitudeStatus, topics.gimbal_attitude,
                                  self._on_gimbal, PX4_OUT_QOS)
         node.create_subscription(PointStamped, topic(config.id, POSITION_TOPIC),
@@ -163,15 +167,15 @@ class OperatorUi:
     """
 
     def __init__(self, node, drones: tuple[DroneConfig, ...], area: SearchArea,
-                 hostile_id: int | None = None):
-        """`hostile_id`: the drone that plays the target in the simulation (attack.target_id);
-        the page draws it as a hostile."""
+                 hostile_ids: tuple[int, ...] = ()):
+        """`hostile_ids`: the drones that play targets in the simulation (attack.target_ids,
+        or attack.target_id); the page draws each as unknown until a defender spots it."""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
         self._string = String
-        self.monitors = [DroneMonitor(node, d) for d in drones]
-        self.hostile_id = hostile_id
+        self.hostile_ids = tuple(hostile_ids)
+        self.monitors = [DroneMonitor(node, d, hostile=d.id in self.hostile_ids) for d in drones]
         self._lock = threading.Lock()
         self.area = area
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -212,12 +216,12 @@ class OperatorUi:
     def _views(self, now: float) -> list[dict]:
         refs = {m.id: m.ref for m in self.monitors if m.ref is not None}
         origin = self.world_latlon or world_origin(refs, {m.id: m.spawn for m in self.monitors},
-                                                   skip=(self.hostile_id,))
+                                                   skip=self.hostile_ids)
         for m in self.monitors:
             m.origin = origin
         views = [m.view(now) for m in self.monitors]
         for view in views:
-            view['hostile'] = view['id'] == self.hostile_id
+            view['hostile'] = view['id'] in self.hostile_ids
         return views
 
     def _update_events(self) -> None:
@@ -330,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
 
     rclpy.init()
     node = rclpy.create_node('operator_ui')
-    ui = OperatorUi(node, config.drones, area, hostile_id=config.attack.target_id)
+    ui = OperatorUi(node, config.drones, area, hostile_ids=config.hostile_ids)
     server = ThreadingHTTPServer(('0.0.0.0', args.port), make_handler(ui))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
