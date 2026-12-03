@@ -101,6 +101,26 @@ def px4_pid(instance: int) -> int | None:
     return int(out[0]) if out else None
 
 
+# A PX4 starting next to others can fail to set up its link to ROS: the one MicroXRCE agent
+# (it outlives every PX4 in the container) answers late while it is still clearing the
+# sessions of the PX4s that were stopped, PX4 logs "create entities failed ... pubs init
+# failed", and that PX4 then exits instead of retrying. So PX4s are started one at a time,
+# each until its link is up (the first data writer it creates), and started again if it fails.
+DDS_SETUP_TIMEOUT_S = 60.0
+DDS_SETUP_ATTEMPTS = 3
+DDS_UP = 'data writer'  # "successfully created rt/px4_N/fmu/out/... data writer": linked
+DDS_FAILED = ('init failed', 'create entities failed')
+
+
+def dds_state(log_text: str) -> str | None:
+    """'up', 'failed', or None (still setting up) from a PX4 log."""
+    if any(f in log_text for f in DDS_FAILED):
+        return 'failed'
+    if DDS_UP in log_text:
+        return 'up'
+    return None
+
+
 class Px4Process:
     """Stops and starts one PX4 instance the way mount-backend.sh does, with the
     environment and folder of the one that ran first (model, world, HEADLESS)."""
@@ -144,6 +164,33 @@ class Px4Process:
                           str(self.instance), '-d'],
                          env=env, cwd=self.cwd, stdin=subprocess.DEVNULL, stdout=log,
                          stderr=subprocess.STDOUT, start_new_session=True)
+
+    def start_linked(self, model_name: str, log=None) -> None:
+        """start(), and wait until PX4's link to ROS is set up; a PX4 whose setup fails (or
+        that exits) is started again, up to DDS_SETUP_ATTEMPTS times (see DDS_SETUP_*)."""
+        path = f'/tmp/px4_{self.instance}.log'
+        for attempt in range(1, DDS_SETUP_ATTEMPTS + 1):
+            self.start(model_name)
+            deadline = time.monotonic() + DDS_SETUP_TIMEOUT_S
+            state = None
+            while state is None and time.monotonic() < deadline:
+                time.sleep(0.25)
+                try:
+                    with open(path, errors='replace') as f:
+                        state = dds_state(f.read())
+                except OSError:
+                    pass
+                if state is None and px4_pid(self.instance) is None:
+                    state = 'exited'
+            if state == 'up':
+                return
+            if log is not None:
+                log.warning(f'PX4 {self.instance}: link to ROS not set up '
+                            f'({state or "timed out"}), attempt {attempt}/{DDS_SETUP_ATTEMPTS}')
+            self.stop()
+            time.sleep(1.0)
+        raise RuntimeError(f'PX4 {self.instance} could not set up its link to ROS in '
+                           f'{DDS_SETUP_ATTEMPTS} attempts (see {path})')
 
 
 def set_model_pose(world: str, name: str, east: float, north: float, up: float = 0.3) -> bool:
@@ -348,7 +395,7 @@ class GazeboSurveillance(SurveillanceWorld):
                             for h, (north, east) in starts.items()})
         for h, (north, east) in starts.items():
             self.hostiles[h].reset((north, east, 0.0))
-            self.hostile_px4[h].start(self.names[h])
+            self.hostile_px4[h].start_linked(self.names[h], self.log)
         manager = SwarmManager(Swarm([self.hostiles[h] for h in starts]), TOLERANCE_M)
         logs = ', '.join(f'/tmp/px4_{h}.log' for h in starts)
         wait_until(manager.connected, RESPAWN_TIMEOUT_S,
@@ -424,7 +471,7 @@ class GazeboSurveillance(SurveillanceWorld):
         time.sleep(1.0)  # its last messages
         self.set_down(name, east, north, f'drone {drone_id}')
         p.drone.reset((north, east, 0.0))
-        self.defender_px4[drone_id].start(name)
+        self.defender_px4[drone_id].start_linked(name, self.log)
         log = f'/tmp/px4_{drone_id}.log'
         one = SwarmManager(Swarm([p.drone]), TOLERANCE_M)
         wait_until(one.connected, RESPAWN_TIMEOUT_S, f'drone {drone_id} to connect (see {log})')
@@ -616,7 +663,7 @@ class GazeboSurveillance(SurveillanceWorld):
             except (RuntimeError, TimeoutError) as e:
                 self.log.warning(str(e))
             self.hostiles[h].reset((hx, hy, 0.0))
-            self.hostile_px4[h].start(self.names[h])
+            self.hostile_px4[h].start_linked(self.names[h], self.log)
 
 
 def ros_world(name: str, swarm_config, options):
