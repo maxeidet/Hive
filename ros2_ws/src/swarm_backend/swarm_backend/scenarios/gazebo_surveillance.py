@@ -299,22 +299,38 @@ class GazeboSurveillance(SurveillanceWorld):
         """A drone model (its PX4 stopped) upright and still on the ground at (east, north),
         Gazebo ENU: teleported there, and again if it does not stand (up to
         PLACE_ATTEMPTS times)."""
+        self.set_down_many({name: (east, north, what)})
+
+    def set_down_many(self, places: dict) -> None:
+        """set_down for several models at once (name -> (east, north, what)): all teleported,
+        one settle for all of them, and only the ones that do not stand moved again. Each
+        ends as set_down leaves it; a wave's hostiles take one settle instead of one each."""
+        todo = dict(places)
         for attempt in range(1, PLACE_ATTEMPTS + 1):
-            if not set_model_pose(self.world, name, east, north):
-                self.log.warning(f'Gazebo did not confirm moving {name}')
+            for name, (east, north, _) in todo.items():
+                if not set_model_pose(self.world, name, east, north):
+                    self.log.warning(f'Gazebo did not confirm moving {name}')
             self.wait_sim(SETTLE_ON_GROUND_S / 2)
-            before = self._model_poses.get(name)
+            before = {name: self._model_poses.get(name) for name in todo}
             self.wait_sim(SETTLE_ON_GROUND_S / 2)
-            after = self._model_poses.get(name)
-            if before is None or after is None:
-                return  # no poses: nothing to check
-            tilt, moved = tilt_deg(after[1]), math.dist(before[0], after[0])
-            if tilt <= UPRIGHT_MAX_TILT_DEG and moved <= STILL_M:
+            failed = {}
+            for name, place in todo.items():
+                after = self._model_poses.get(name)
+                if before[name] is None or after is None:
+                    continue  # no poses: nothing to check
+                tilt, moved = tilt_deg(after[1]), math.dist(before[name][0], after[0])
+                if tilt <= UPRIGHT_MAX_TILT_DEG and moved <= STILL_M:
+                    continue
+                what = place[2]
+                self.log.warning(f'{what[0].upper() + what[1:]} not standing after the move '
+                                 f'(tilt {tilt:.0f} deg, moved {moved:.2f} m), '
+                                 f'attempt {attempt}/{PLACE_ATTEMPTS}')
+                stop_motors(name)
+                failed[name] = place
+            if not failed:
                 return
-            self.log.warning(f'{what[0].upper() + what[1:]} not standing after the move '
-                             f'(tilt {tilt:.0f} deg, moved {moved:.2f} m), '
-                             f'attempt {attempt}/{PLACE_ATTEMPTS}')
-            stop_motors(name)
+            todo = failed
+        east, north, what = next(iter(todo.values()))
         raise RuntimeError(f'{what[0].upper() + what[1:]} does not stand still at '
                            f'E {east:+.0f} N {north:+.0f} m (see Gazebo)')
 
@@ -327,7 +343,10 @@ class GazeboSurveillance(SurveillanceWorld):
         time.sleep(1.0)  # their last messages
         for h, (north, east) in starts.items():
             self.log.info(f'Starting hostile drone {h} at N {north:+.0f} E {east:+.0f} m')
-            self.set_hostile_down(h, east, north)
+        # All on the ground at once (one settle for the wave), then their PX4s.
+        self.set_down_many({self.names[h]: (east, north, f'hostile drone {h}')
+                            for h, (north, east) in starts.items()})
+        for h, (north, east) in starts.items():
             self.hostiles[h].reset((north, east, 0.0))
             self.hostile_px4[h].start(self.names[h])
         manager = SwarmManager(Swarm([self.hostiles[h] for h in starts]), TOLERANCE_M)
