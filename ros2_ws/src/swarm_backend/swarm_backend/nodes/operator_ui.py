@@ -15,7 +15,9 @@ running the area is only stored.
 
 At startup it loads the last saved 3D map (data/map_colors.npz, --map-colors), so the page
 shows it before any mapping run; a run that starts replaces it with its own, which begins
-from the same file.
+from the same file. Before the first area is sent the operator chooses which map to work on
+(POST /api/map_choice): continue the last one, start a blank one, or load one of the saved
+maps in data/maps/ (ui/map_library.py, which keeps the replaced map there).
 
     python3 -m swarm_backend.nodes.operator_ui --config <swarm.yaml> [--port 8090]
 
@@ -33,8 +35,9 @@ from pathlib import Path
 from swarm_backend.config import DroneConfig, default_config_path, load_config
 from swarm_backend.explore.area import COMMAND_TOPIC as EXPLORE_COMMAND_TOPIC
 from swarm_backend.explore.area import STATUS_TOPIC as EXPLORE_STATUS_TOPIC
-from swarm_backend.explore.area import DEFAULT_STOP_PCT, area_command
+from swarm_backend.explore.area import DEFAULT_STOP_PCT, FINISHED, area_command
 from swarm_backend.ui.cubes import CubeStore
+from swarm_backend.ui.map_library import CachedView, MapLibrary
 from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, attack_view, drone_home,
                                    background, drone_status, drone_view, sdf_origin,
                                    split_stop_coverage, update_map_area, update_search_area,
@@ -179,10 +182,12 @@ class OperatorUi:
 
     def __init__(self, node, drones: tuple[DroneConfig, ...], area: SearchArea,
                  hostile_id: int | None = None, show_photo: bool = False,
-                 saved_map: Path | None = None):
+                 saved_map: Path | None = None, data_dir: Path | None = None):
         """`hostile_id`: the drone that plays the target in the simulation (attack.target_id);
         the page draws it as a hostile. `show_photo`: draw the aerial photo under the map.
-        `saved_map`: the colours file of the last mapping run, shown until a run sends cubes."""
+        `saved_map`: the colours file of the last mapping run, shown until a run sends cubes.
+        `data_dir`: where the working map and the saved maps are (ros2_ws/data); without it
+        there is no map choice."""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
@@ -195,6 +200,9 @@ class OperatorUi:
         self.area = area
         self.map_area = MapArea()
         self.stop_pct = DEFAULT_STOP_PCT  # coverage at which the next mission ends
+        self.maps = MapLibrary(data_dir) if data_dir is not None else None
+        self._maps_view = CachedView(self.maps) if self.maps else None
+        self.map_chosen = self.maps is None  # the operator has chosen which map to work on
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._area_pub = node.create_publisher(String, SEARCH_AREA_TOPIC, latched)
@@ -280,8 +288,9 @@ class OperatorUi:
             map_area = self.map_area.to_dict()
             stop_pct = self.stop_pct
             events = self.events.after(events_after)
+        maps = {'chosen': self.map_chosen, **self._maps_view.get()} if self.maps else None
         return {'search_area': area, 'map_area': map_area, 'stop_coverage_pct': stop_pct,
-                'drones': views,
+                'maps': maps, 'drones': views,
                 'explore': self.explore(),
                 'map': background(STATIC_DIR, self.show_photo),
                 'events': events, 'uptime_s': round(now - self.started, 1)}
@@ -306,6 +315,8 @@ class OperatorUi:
         """Store the area (and the stop coverage, if given) and send it to the exploration
         node."""
         data, stop_pct = split_stop_coverage(data)
+        if not self.map_chosen and (data.get('circle') or data.get('points')):
+            raise ValueError('Choose a map first: continue the last one, a blank one or a saved one')
         with self._lock:
             self.map_area = update_map_area(self.map_area, data)
             if stop_pct is not None:
@@ -319,6 +330,30 @@ class OperatorUi:
         self._log.info(f'Map area {m.revision}: {m.describe() or "none"}'
                        + (f', stop at {self.stop_pct:g} % coverage' if m.shape else ''))
         return m
+
+    def choose_map(self, data: dict) -> dict:
+        """The operator's choice of map (ui/map_library.py MapLibrary.choose). Refused while a
+        mission flies, since it extends the working map."""
+        if self.maps is None:
+            raise ValueError('No map library (the UI was started without a data folder)')
+        status = self.explore()['status']
+        if status and status.get('state') not in FINISHED:
+            raise ValueError('A mapping mission is flying: change the map when it has landed')
+        with self._lock:
+            text, colors = self.maps.choose(data)
+            self.map_chosen = True
+            self._maps_view.invalidate()
+            self.events.add(time.monotonic() - self.started, 'operator', text)
+        if colors is None:
+            self.cubes.clear()
+        else:
+            try:
+                self.cubes.load(colors)
+            except (OSError, KeyError, ValueError) as e:
+                self._log.warning(f'Could not show {colors}: {e}')
+                self.cubes.clear()
+        self._log.info(text)
+        return {'detail': text}
 
     def _publish_map_area(self) -> None:
         """Send the map area to the exploration node: start mapping it, or stop if cleared."""
@@ -368,7 +403,8 @@ def make_handler(ui):
     """`ui`: anything with state(events_after), set_search_area(data), set_map_area(data),
     cubes and show_photo, like OperatorUi."""
     setters = {'/api/search_area': lambda ui, data: ui.set_search_area(data),
-               '/api/map_area': lambda ui, data: ui.set_map_area(data)}
+               '/api/map_area': lambda ui, data: ui.set_map_area(data),
+               '/api/map_choice': lambda ui, data: ui.choose_map(data)}
 
     class Handler(BaseHTTPRequestHandler):
 
@@ -397,11 +433,11 @@ def make_handler(ui):
                 data = json.loads(self.rfile.read(length) or b'{}')
                 if not isinstance(data, dict):
                     raise ValueError('Expected a JSON object')
-                area = setter(ui, data)
+                result = setter(ui, data)
             except ValueError as e:  # json.JSONDecodeError is a ValueError
                 self._json(400, {'error': str(e)})
                 return
-            self._json(200, area.to_dict())
+            self._json(200, result.to_dict() if hasattr(result, 'to_dict') else result)
 
         def _json(self, code: int, body) -> None:
             self._send(code, json.dumps(body).encode(), 'application/json')
@@ -432,6 +468,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--map-colors', type=Path, default=Path('data/map_colors.npz'),
                         help='the last mapping run\'s saved 3D map, shown at startup (default: '
                              'data/map_colors.npz, where explorenode saves it)')
+    parser.add_argument('--data', type=Path, default=Path('data'),
+                        help='the working map and the saved maps (data/maps/) the operator '
+                             'chooses between (default: data, where explorenode saves the map)')
     parser.add_argument('--show-photo', action='store_true',
                         help='draw the aerial photo of the world under the map (default: plain grey)')
     args = parser.parse_args(argv)
@@ -447,7 +486,8 @@ def main(argv: list[str] | None = None) -> int:
     rclpy.init()
     node = rclpy.create_node('operator_ui')
     ui = OperatorUi(node, config.drones, area, hostile_id=config.attack.target_id,
-                    show_photo=args.show_photo, saved_map=args.map_colors.resolve())
+                    show_photo=args.show_photo, saved_map=args.map_colors.resolve(),
+                    data_dir=args.data.resolve())
     server = ThreadingHTTPServer(('0.0.0.0', args.port), make_handler(ui))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

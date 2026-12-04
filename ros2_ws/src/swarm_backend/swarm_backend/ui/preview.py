@@ -12,10 +12,12 @@ Then open http://localhost:8091. --show-photo draws ui/static/map.png under it.
 import argparse
 import math
 import sys
+import tempfile
 import threading
 import time
 import types
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 
 try:
     import yaml  # noqa: F401  (operator_ui -> config imports it; the preview never reads a config)
@@ -25,6 +27,7 @@ except ImportError:
 from swarm_backend.explore.area import DEFAULT_STOP_PCT  # noqa: E402
 from swarm_backend.explore.cube_colors import encode, height_color  # noqa: E402
 from swarm_backend.ui.cubes import CubeStore  # noqa: E402
+from swarm_backend.ui.map_library import CachedView, MapLibrary  # noqa: E402
 from swarm_backend.nodes.operator_ui import STATIC_DIR, make_handler  # noqa: E402
 from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, background,  # noqa: E402
                                    split_stop_coverage, update_map_area, update_search_area)
@@ -59,8 +62,13 @@ def made_up_cubes(n: int) -> bytes:
 class PreviewUi:
     """Stands in for OperatorUi: same state() and setters, made-up drones."""
 
-    def __init__(self, drones: int, cubes: int = 5000, show_photo: bool = False):
+    def __init__(self, drones: int, cubes: int = 5000, show_photo: bool = False,
+                 data_dir: Path | None = None):
         self.show_photo = show_photo
+        # The map choice works on a folder of its own (an empty temporary one by default).
+        self.maps = MapLibrary(data_dir or Path(tempfile.mkdtemp(prefix='hive_preview_maps_')))
+        self._maps_view = CachedView(self.maps, ttl_s=0.0)
+        self.map_chosen = False
         self.cubes = CubeStore()
         self.cubes.apply(made_up_cubes(cubes))
         self.area = SearchArea(45.0, 90.0, 150.0)
@@ -89,6 +97,7 @@ class PreviewUi:
         with self._lock:
             return {'search_area': self.area.to_dict(), 'map_area': self.map_area.to_dict(),
                     'stop_coverage_pct': self.stop_pct,
+                    'maps': {'chosen': self.map_chosen, **self._maps_view.get()},
                     'drones': [self._drone(i, t) for i in range(self.n)],
                     'explore': {'connected': False, 'status': None},
                     'map': background(STATIC_DIR, self.show_photo), 'events': self.events.after(events_after),
@@ -103,6 +112,8 @@ class PreviewUi:
 
     def set_map_area(self, data: dict) -> MapArea:
         data, stop_pct = split_stop_coverage(data)
+        if not self.map_chosen and (data.get('circle') or data.get('points')):
+            raise ValueError('Choose a map first: continue the last one, a blank one or a saved one')
         with self._lock:
             self.map_area = m = update_map_area(self.map_area, data)
             if stop_pct is not None:
@@ -112,6 +123,17 @@ class PreviewUi:
                             detail=m.describe())
             return m
 
+    def choose_map(self, data: dict) -> dict:
+        with self._lock:
+            text, colors = self.maps.choose(data)
+            self.map_chosen = True
+            self.events.add(time.monotonic() - self.started, 'operator', text)
+        if data.get('choice') == 'blank':
+            self.cubes.clear()
+        elif colors is not None:
+            self.cubes.load(colors)
+        # 'continue' with no saved map keeps the made-up cubes, to have something to look at.
+        return {'detail': text}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -120,8 +142,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--drones', type=int, default=3, help='made-up drones circling the base')
     parser.add_argument('--cubes', type=int, default=5000, help='made-up cubes of a 3D map')
     parser.add_argument('--show-photo', action='store_true', help='draw the aerial photo')
+    parser.add_argument('--data', type=Path, default=None,
+                        help='folder with a working map and data/maps/ to choose between '
+                             '(default: an empty temporary one)')
     args = parser.parse_args(argv)
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(PreviewUi(args.drones, args.cubes, args.show_photo)))
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(PreviewUi(args.drones, args.cubes, args.show_photo, args.data)))
     server.daemon_threads = True
     print(f'Operator UI preview (no ROS) on http://localhost:{args.port}. Ctrl-C stops it.',
           flush=True)

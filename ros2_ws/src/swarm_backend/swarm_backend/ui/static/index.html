@@ -76,6 +76,24 @@
   .hint [hidden] { display: none; }
   .hint { margin: 10px 0 0; color: var(--faint); font-size: 11px; line-height: 1.5; }
   .hint kbd { font: 10px var(--mono); color: var(--muted); padding: 0 4px; border-radius: 4px; border: 1px solid var(--edge); }
+  .maprow { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .maprow #mapName { flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .maprow .btn { padding: 3px 10px; font-size: 11.5px; }
+  .mapdlg { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: rgba(4, 10, 12, .55); }
+  .mapdlg[hidden], .mapdlg [hidden] { display: none !important; }
+  .mapdlg-box { width: min(460px, 92vw); max-height: 82vh; overflow: auto; background: rgba(13, 21, 23, .97); }
+  .mapdlg h2.title { font: 400 17px/1.3 var(--sans); margin: 0 0 6px; color: var(--text); }
+  .mapopts { display: grid; gap: 8px; margin: 12px 0 14px; }
+  .mapopt { all: unset; box-sizing: border-box; cursor: pointer; display: block; width: 100%; padding: 10px 12px; border-radius: 10px; background: rgba(0, 0, 0, .22); border: 1px solid var(--edge); }
+  .mapopt:hover:not([disabled]), .mapopt:focus-visible { border-color: rgba(195, 166, 255, .6); }
+  .mapopt[disabled] { opacity: .4; cursor: default; }
+  .mapopt b { display: block; font-weight: 500; font-size: 13px; color: var(--text); }
+  .mapopt span { font-size: 11.5px; color: var(--muted); }
+  .maplist { display: grid; gap: 6px; margin-top: 6px; }
+  .maplist .mapopt { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 8px 12px; }
+  .maplist .empty { font-size: 11.5px; color: var(--faint); }
+  .mapdlg .foot { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 14px; }
+  .mapdlg .foot .note { flex: 1; }
   .stopcov { margin-top: 12px; }
   .stophead { display: flex; justify-content: space-between; align-items: baseline; }
   .stophead b { font: 300 18px/1 var(--sans); font-variant-numeric: tabular-nums; }
@@ -309,6 +327,7 @@
 
     <section class="panel glass map-only" aria-labelledby="scanTitle">
       <div class="ph"><h2 id="scanTitle">Area to map</h2><span class="rev" id="scanRev"></span></div>
+      <div class="maprow" id="mapRow" hidden><span class="label">Map</span><span id="mapName">–</span><button class="btn" id="mapChange">Change</button></div>
       <div class="tabs tools" role="radiogroup" aria-label="Shape to draw">
         <button class="tab" role="radio" data-tool="polygon" aria-checked="true" aria-selected="true">Polygon</button>
         <button class="tab" role="radio" data-tool="circle" aria-checked="false" aria-selected="false">Circle</button>
@@ -365,6 +384,20 @@
       <span><i style="width:12px;height:8px;background:rgba(95,212,154,.12);border:1px solid var(--area)"></i>Sector</span>
       <span id="legendScan" hidden><i style="width:12px;height:8px;background:rgba(195,166,255,.14);border:1px solid var(--scan)"></i>Map area</span>
     </div>
+  </div>
+</div>
+
+<div class="mapdlg" id="mapDlg" hidden role="dialog" aria-modal="true" aria-labelledby="mapDlgTitle">
+  <div class="glass panel mapdlg-box">
+    <h2 class="title" id="mapDlgTitle">Which map do you want to work on?</h2>
+    <p class="hint">Missions add to the map you choose. Nothing is deleted: the map you leave is kept under Saved maps.</p>
+    <div class="mapopts">
+      <button class="mapopt" id="mapContinue"><b>Continue the last map</b><span id="mapContinueInfo"></span></button>
+      <button class="mapopt" id="mapBlank"><b>Start a blank map</b><span>the next mission maps from nothing</span></button>
+    </div>
+    <span class="label">Saved maps</span>
+    <div class="maplist" id="mapList"></div>
+    <div class="foot"><span class="note" id="mapDlgNote"></span><button class="btn" id="mapDlgClose">Cancel</button></div>
   </div>
 </div>
 
@@ -1034,6 +1067,63 @@
     $('plannerLed').className = 'led' + (cls ? ' ' + cls : '');
   }
 
+  // ---- which map: the operator chooses before the first area (continue, blank or saved) --
+  let mapDlgOpen = false, mapListKey = '', mapBusy = false;
+  const cubesText = n => n == null ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1)} M cubes` : n >= 1e3 ? `${Math.round(n / 1e3)} k cubes` : `${n} cubes`;
+  const whenText = iso => iso ? iso.replace('T', ' ').slice(0, 16) : '';
+  const mapInfo = m => [cubesText(m.cubes), whenText(m.modified)].filter(Boolean).join(' · ');
+  function syncMaps() {
+    const m = server.maps, x = server.explore || {}, st = x.connected ? x.status : null;
+    const flying = !!(st && !MISSION_OVER.includes(st.state));
+    $('mapRow').hidden = !m;
+    if (!m) { $('mapDlg').hidden = true; return; }
+    const w = m.working;
+    $('mapName').textContent = !m.chosen ? 'not chosen yet'
+      : !w ? 'blank (nothing mapped yet)' : (w.source ? `saved map ${w.source}` : 'last map') + (w.cubes != null ? ` · ${cubesText(w.cubes)}` : '');
+    $('mapChange').disabled = flying || mapBusy;
+    $('mapChange').title = flying ? 'A mission is flying: change the map when it has landed' : 'Continue, start a blank map or load a saved one';
+    const show = mode === 'map' && (!m.chosen || mapDlgOpen);
+    $('mapDlg').hidden = !show;
+    if (!show) return;
+    $('mapContinue').disabled = mapBusy || flying;
+    $('mapContinueInfo').textContent = w ? (w.source ? `saved map ${w.source} · ` : '') + mapInfo(w) : 'there is no last map: this starts blank';
+    $('mapBlank').disabled = mapBusy || flying;
+    $('mapDlgClose').hidden = !m.chosen;
+    const key = JSON.stringify([m.saved, mapBusy, flying]);
+    if (key !== mapListKey) {
+      mapListKey = key;
+      const list = $('mapList'); list.textContent = '';
+      if (!m.saved.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'none yet: a map you leave is saved here'; list.append(e); }
+      for (const s of m.saved) {
+        const b = document.createElement('button'); b.className = 'mapopt'; b.disabled = mapBusy || flying;
+        const name = document.createElement('b'), info = document.createElement('span');
+        name.textContent = s.name; info.textContent = mapInfo(s) || `${s.size_kb} kB`;
+        b.append(name, info); b.onclick = () => chooseMap({ choice: 'load', name: s.name });
+        list.append(b);
+      }
+    }
+  }
+  async function chooseMap(body) {
+    mapBusy = true; $('mapDlgNote').textContent = ''; $('mapDlgNote').className = 'note'; syncMaps();
+    try {
+      const res = await fetch('/api/map_choice', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || res.statusText);
+      server.maps.chosen = true; mapDlgOpen = false; mapListKey = '';
+      scanMsg = { text: out.detail };
+    } catch (e) {
+      $('mapDlgNote').textContent = e.message; $('mapDlgNote').className = 'note err';
+    }
+    mapBusy = false; syncScan();
+  }
+  $('mapContinue').onclick = () => chooseMap({ choice: 'continue' });
+  $('mapBlank').onclick = () => chooseMap({ choice: 'blank' });
+  $('mapChange').onclick = () => { mapDlgOpen = true; mapListKey = ''; syncScan(); };
+  $('mapDlgClose').onclick = () => { mapDlgOpen = false; syncScan(); };
+  document.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && !$('mapDlg').hidden && server && server.maps && server.maps.chosen) { mapDlgOpen = false; syncScan(); }
+  });
+
   // ---- stop coverage: the handle sets where the next mission ends; the bar shows coverage -
   const MIN_STOP = 10;
   let stopDraft = null;  // the handle's value until it is sent with an area
@@ -1068,6 +1158,7 @@
     if (!server) return;
     syncPlanner();
     syncStop();
+    syncMaps();
     const s = scanShown(), m = server.map_area, pts = s ? s.points : [], circle = s ? isCircle(s) : tool === 'circle';
     const crossing = s && !circle && selfCrossing(pts, s.closed);
     const r = circle && pts.length === 2 ? radiusOf(s) : null;
@@ -1079,7 +1170,8 @@
       : pts.length >= 2 ? `${Math.round(span(pts))}<small>m</small>` : '–';
     for (const id of ['scanPtsBox', 'scanAreaBox', 'scanSpanBox']) $(id).classList.toggle('dirty', !!scanDraft);
     $('scanRev').textContent = m.shape ? 'rev ' + m.revision : '';
-    $('scanSend').disabled = !(scanDraft && scanDraft.closed && (circle ? r >= 3 : pts.length >= 3 && !crossing));
+    const mapChosen = !server.maps || server.maps.chosen;
+    $('scanSend').disabled = !mapChosen || !(scanDraft && scanDraft.closed && (circle ? r >= 3 : pts.length >= 3 && !crossing));
     $('scanUndo').disabled = !pts.length;
     $('scanClear').disabled = !scanDraft && !m.shape;
     $('legendScan').hidden = !s && mode !== 'map';

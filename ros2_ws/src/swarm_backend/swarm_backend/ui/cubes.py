@@ -51,6 +51,14 @@ class CubeStore:
             self._from = self._version  # every page gets the whole map
         return len(cubes)
 
+    def clear(self) -> None:
+        """Show no cubes (the operator started a blank map)."""
+        with self._lock:
+            self._cubes = {}
+            self._version += 1
+            self._log.clear()
+            self._from = self._version
+
     def apply(self, data: bytes) -> None:
         try:
             d = decode(data)

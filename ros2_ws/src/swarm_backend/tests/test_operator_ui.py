@@ -297,10 +297,11 @@ def test_the_stop_coverage_is_split_off_the_map_area_request():
         split_stop_coverage({**area, 'stop_coverage_pct': 0})
 
 
-def test_the_preview_keeps_the_stop_coverage_for_the_page():
+def test_the_preview_keeps_the_stop_coverage_for_the_page(tmp_path):
     from swarm_backend.ui.preview import PreviewUi
-    ui = PreviewUi(drones=0, cubes=10)
+    ui = PreviewUi(drones=0, cubes=10, data_dir=tmp_path)
     assert ui.state()['stop_coverage_pct'] == 85.0
+    ui.choose_map({'choice': 'continue'})
     ui.set_map_area({'circle': {'centre': [10.0, 0.0], 'radius_m': 5.0}, 'stop_coverage_pct': 65})
     assert ui.state()['stop_coverage_pct'] == 65.0
     assert ui.state()['map_area']['shape'] == 'circle'
