@@ -125,6 +125,18 @@ def _segments_cross(p1, p2, q1, q2) -> bool:
     return d1 * d2 < 0 and d3 * d4 < 0
 
 
+def split_stop_coverage(data: dict) -> tuple[dict, float | None]:
+    """The map area request without its optional `stop_coverage_pct` (the coverage at which
+    the mission ends, see explore/area.py), and that value checked (None if not given).
+    Raises ValueError on a bad value."""
+    from swarm_backend.explore.area import stop_coverage
+    if not isinstance(data, dict):
+        raise ValueError('The map area must be a JSON object')
+    rest = {k: v for k, v in data.items() if k != 'stop_coverage_pct'}
+    raw = data.get('stop_coverage_pct')
+    return rest, (stop_coverage(raw) if raw is not None else None)
+
+
 def update_map_area(current: MapArea, data: dict) -> MapArea:
     """The area to map the operator asked for: data = {'points': [[north, east], ...]} or
     {'circle': {'centre': [north, east], 'radius_m': r}}.

@@ -109,7 +109,8 @@ class ExploreNode:
                 self._set_locked(detail='Busy: the last drone is still flying home')
                 return
             run = status.run + 1
-            self.progress = Progress(Status(STARTING, box=command.box, run=run))
+            self.progress = Progress(Status(STARTING, box=command.box, run=run,
+                                            stop_pct=command.stop_pct))
         data = self.workdir / 'data'
         (data / 'coverage.csv').unlink(missing_ok=True)  # so the status never shows the last run's
         if self.extend:
@@ -120,7 +121,7 @@ class ExploreNode:
         else:
             (data / 'map.bt').unlink(missing_ok=True)
         cmd = ['ros2', 'launch', 'swarm_backend', 'daep_exploration.launch.py',
-               *command.box.launch_args(), f'drone_id:={self.drone_id}',
+               *command.launch_args(), f'drone_id:={self.drone_id}',
                *sensor_args, f'extend:={str(self.extend).lower()}']
         self.log.info(f'Run {run}: {" ".join(cmd[4:])}')
         self.proc = subprocess.Popen(

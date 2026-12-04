@@ -10,7 +10,11 @@ north and east in metres, see ui/model.py MapArea), and optionally the heights:
 
   {"command": "start", "area": {"circle": {"centre": [n, e], "radius_m": r}}}
   {"command": "start", "area": {"points": [[n, e], ...]}, "alt": 23, "z_min": 2, "z_max": 24}
+  {"command": "start", "area": {...}, "stop_coverage_pct": 80}
   {"command": "stop"}
+
+stop_coverage_pct is the coverage of the box at which DAEP ends the mission; without it DAEP
+uses its own setting (85 % for a lidar that sees all around, see the launch file).
 
 DAEP explores an axis-aligned box only, so a circle or polygon becomes the box around it:
 the drone maps a little more than was drawn.
@@ -39,6 +43,20 @@ MIN_HALF_SIZE_M = 2.0  # a smaller box leaves DAEP no room to sample
 UI_ALT = 23.0
 UI_Z_MIN = 0.5  # lower than hive_base_forest.txt: DAEP then counts the space just above the ground
 UI_Z_MAX = 24.0
+# The coverage (percent of the box) at which a mission ends, as the operator UI sets it.
+DEFAULT_STOP_PCT = 85.0
+MIN_STOP_PCT, MAX_STOP_PCT = 10.0, 100.0
+
+
+def stop_coverage(value) -> float:
+    """A stop coverage in percent, checked. Raises ValueError."""
+    try:
+        pct = float(value)
+    except (TypeError, ValueError):
+        raise ValueError('stop_coverage_pct must be a number') from None
+    if not (math.isfinite(pct) and MIN_STOP_PCT <= pct <= MAX_STOP_PCT):
+        raise ValueError(f'stop_coverage_pct must be {MIN_STOP_PCT:g}..{MAX_STOP_PCT:g}')
+    return pct
 
 # What the exploration is doing, in order. DONE, STOPPED and FAILED end it.
 IDLE, STARTING, TAKING_OFF, FLYING_TO_AREA, EXPLORING, LANDING, DONE, STOPPING, STOPPED, \
@@ -72,6 +90,12 @@ class Box:
 class Command:
     kind: str  # 'start' or 'stop'
     box: Box | None = None
+    stop_pct: float | None = None  # coverage at which DAEP ends the mission; None: its own
+
+    def launch_args(self) -> list[str]:
+        """Arguments for launch/daep_exploration.launch.py (a start command)."""
+        return [*self.box.launch_args(),
+                *([f'coverage_threshold:={self.stop_pct:g}'] if self.stop_pct is not None else [])]
 
 
 def box_around(area: dict, alt: float = DEFAULT_ALT, z_min: float = DEFAULT_Z_MIN,
@@ -107,18 +131,21 @@ def box_around(area: dict, alt: float = DEFAULT_ALT, z_min: float = DEFAULT_Z_MI
 
 
 def area_command(points=(), circle=None, alt: float = UI_ALT, z_min: float = UI_Z_MIN,
-                 z_max: float = UI_Z_MAX) -> str:
+                 z_max: float = UI_Z_MAX, stop_pct: float | None = None) -> str:
     """The JSON for /explore/command from the operator UI's map area (ui/model.py MapArea):
     start mapping the circle (north, east, radius_m) or polygon [(north, east), ...] between
-    the given heights, or stop when there is neither (the operator cleared the area)."""
+    the given heights, ending at stop_pct coverage, or stop when there is neither (the
+    operator cleared the area)."""
     if circle:
         area = {'circle': {'centre': [circle[0], circle[1]], 'radius_m': circle[2]}}
     elif points:
         area = {'points': [list(p) for p in points]}
     else:
         return json.dumps({'command': 'stop'})
-    return json.dumps({'command': 'start', 'area': area, 'alt': alt, 'z_min': z_min,
-                       'z_max': z_max})
+    command = {'command': 'start', 'area': area, 'alt': alt, 'z_min': z_min, 'z_max': z_max}
+    if stop_pct is not None:
+        command['stop_coverage_pct'] = stop_pct
+    return json.dumps(command)
 
 
 def parse_command(text: str) -> Command:
@@ -134,7 +161,9 @@ def parse_command(text: str) -> Command:
     if not isinstance(data.get('area'), dict):
         raise ValueError('A start command needs an area')
     heights = {k: float(data[k]) for k in ('alt', 'z_min', 'z_max') if data.get(k) is not None}
-    return Command('start', box_around(data['area'], **heights))
+    stop = data.get('stop_coverage_pct')
+    return Command('start', box_around(data['area'], **heights),
+                   stop_coverage(stop) if stop is not None else None)
 
 
 @dataclass(frozen=True)
@@ -146,11 +175,13 @@ class Status:
     coverage_pct: float | None = None
     map_path: str | None = None
     run: int = 0  # +1 for every exploration started
+    stop_pct: float | None = None  # coverage this run ends at, None: DAEP's own setting
 
     def to_json(self) -> str:
         return json.dumps({'state': self.state, 'detail': self.detail, 'run': self.run,
                            'box': self.box.to_dict() if self.box else None,
-                           'coverage_pct': self.coverage_pct, 'map': self.map_path})
+                           'coverage_pct': self.coverage_pct, 'map': self.map_path,
+                           'stop_coverage_pct': self.stop_pct})
 
 
 # Lines of the launch's output that move the exploration on (daep_bridge, rpl_exploration,

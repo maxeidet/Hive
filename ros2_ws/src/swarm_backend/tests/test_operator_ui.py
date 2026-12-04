@@ -286,3 +286,23 @@ def test_drones_placed_right_whatever_spawns_the_config_has():
     assert abs(off[0] - 150.0) > 100  # the old way: far off
     for i, spawn in true_spawn.items():
         assert drone_home(wrong_config[i], refs[i], WORLD) == pytest.approx(spawn, abs=1e-3)
+
+
+def test_the_stop_coverage_is_split_off_the_map_area_request():
+    from swarm_backend.ui.model import split_stop_coverage
+    area = {'circle': {'centre': [1.0, 2.0], 'radius_m': 5.0}}
+    assert split_stop_coverage({**area, 'stop_coverage_pct': 60}) == (area, 60.0)
+    assert split_stop_coverage(area) == (area, None)
+    with pytest.raises(ValueError):
+        split_stop_coverage({**area, 'stop_coverage_pct': 0})
+
+
+def test_the_preview_keeps_the_stop_coverage_for_the_page():
+    from swarm_backend.ui.preview import PreviewUi
+    ui = PreviewUi(drones=0, cubes=10)
+    assert ui.state()['stop_coverage_pct'] == 85.0
+    ui.set_map_area({'circle': {'centre': [10.0, 0.0], 'radius_m': 5.0}, 'stop_coverage_pct': 65})
+    assert ui.state()['stop_coverage_pct'] == 65.0
+    assert ui.state()['map_area']['shape'] == 'circle'
+    ui.set_map_area({'points': []})  # a Clear keeps it
+    assert ui.state()['stop_coverage_pct'] == 65.0

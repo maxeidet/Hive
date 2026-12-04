@@ -96,6 +96,8 @@ def nodes(context):
                         '--sweep-every', '3']
     if center:
         bridge_args += ['--start', *center.split(',')]
+    if arg('coverage_threshold').strip():  # last: the operator's choice beats the defaults
+        overrides['coverage_threshold'] = float(arg('coverage_threshold'))
 
     map_box = [f'{v:g}' for v in (*box['boundary/min'], *box['boundary/max'])] if box else []
     extend = arg('extend') == 'true'
@@ -172,6 +174,10 @@ def generate_launch_description():
                               description='how far from the sensor points go into the map, metres '
                                           '(the depth camera sees 19.1 m); DAEP counts what it '
                                           'would see out to the same range'),
+        DeclareLaunchArgument('coverage_threshold', default_value='',
+                              description='percent of the box mapped at which the mission ends; '
+                                          'empty = the default (85 with all_around, else the '
+                                          'yaml\'s 95)'),
         DeclareLaunchArgument('extend', default_value='false',
                               description='true: start from the saved map (data/map.bt) and '
                                           'colours (data/map_colors.npz) and save them back with '

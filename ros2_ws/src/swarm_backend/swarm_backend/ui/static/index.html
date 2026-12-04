@@ -76,6 +76,22 @@
   .hint [hidden] { display: none; }
   .hint { margin: 10px 0 0; color: var(--faint); font-size: 11px; line-height: 1.5; }
   .hint kbd { font: 10px var(--mono); color: var(--muted); padding: 0 4px; border-radius: 4px; border: 1px solid var(--edge); }
+  .stopcov { margin-top: 12px; }
+  .stophead { display: flex; justify-content: space-between; align-items: baseline; }
+  .stophead b { font: 300 18px/1 var(--sans); font-variant-numeric: tabular-nums; }
+  .stophead b small { font-size: 11px; color: var(--muted); margin-left: 2px; }
+  .stophead b.dirty { color: var(--scan); }
+  .covbar { position: relative; height: 18px; margin-top: 6px; }
+  .covbar .track { position: absolute; left: 0; right: 0; top: 6px; height: 6px; border-radius: 3px; background: rgba(0, 0, 0, .32); overflow: hidden; }
+  .covbar .fill { height: 100%; width: 0; background: var(--scan); opacity: .75; transition: width .4s; }
+  .covbar .runmark { position: absolute; top: 2px; width: 2px; height: 14px; margin-left: -1px; border-radius: 1px; background: var(--muted); pointer-events: none; }
+  .covbar input[type=range] { position: absolute; inset: 0; width: 100%; height: 18px; margin: 0; background: transparent; -webkit-appearance: none; appearance: none; cursor: ew-resize; }
+  .covbar input[type=range]::-webkit-slider-runnable-track { height: 18px; background: transparent; }
+  .covbar input[type=range]::-moz-range-track { height: 18px; background: transparent; }
+  .covbar input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 4px; height: 18px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 2px rgba(0, 0, 0, .35); }
+  .covbar input[type=range]::-moz-range-thumb { width: 4px; height: 18px; border: 0; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 2px rgba(0, 0, 0, .35); }
+  .covbar input[type=range]:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; border-radius: 4px; }
+  .covnote { margin-top: 4px; font-size: 11px; color: var(--faint); }
   .planner { display: flex; align-items: center; gap: 8px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--edge); font-size: 11.5px; color: var(--muted); }
   .planner .led { background: var(--faint); box-shadow: none; }
   .planner .led.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(95, 212, 154, .18); }
@@ -303,6 +319,15 @@
         <div id="scanSpanBox"><span class="label" id="scanSpanLbl">Span</span><b id="scanSpan">–</b></div>
       </div>
       <div class="row"><button class="btn scan" id="scanSend" disabled>Send</button><button class="btn" id="scanUndo" disabled>Undo</button><button class="btn" id="scanClear" disabled>Clear</button><span class="note" id="scanNote">click the map to add corners</span></div>
+      <div class="stopcov">
+        <div class="stophead"><span class="label">Stop at coverage</span><b id="stopVal">85<small>%</small></b></div>
+        <div class="covbar" title="Bar: how much of the area the mission has mapped. Handle: the coverage at which the mission ends; drag it to change it.">
+          <div class="track"><div class="fill" id="covFill"></div></div>
+          <div class="runmark" id="runMark" hidden></div>
+          <input type="range" id="stopRange" min="0" max="100" step="1" value="85" aria-label="Stop the mission at this coverage, percent">
+        </div>
+        <div class="covnote" id="covNote">the next mission ends when this much of its area is mapped</div>
+      </div>
       <p class="hint"><span id="hintPolygon">Polygon: click to add a corner, click the first one (or double-click) to close the area.</span><span id="hintCircle" hidden>Circle: click the centre, then click again where the edge should be.</span> Drag a handle to change the area, drag elsewhere to move the map. <kbd>⌫</kbd> removes the last corner, <kbd>Enter</kbd> sends, <kbd>Esc</kbd> reverts. The drone flies there at 23 m, above the trees, and maps 2–24 m.</p>
       <div class="planner" id="planner"><span class="led" id="plannerLed"></span><span id="plannerText">Mapping planner not connected · the area is stored only</span></div>
     </section>
@@ -1009,11 +1034,40 @@
     $('plannerLed').className = 'led' + (cls ? ' ' + cls : '');
   }
 
+  // ---- stop coverage: the handle sets where the next mission ends; the bar shows coverage -
+  const MIN_STOP = 10;
+  let stopDraft = null;  // the handle's value until it is sent with an area
+  const stopPct = () => stopDraft != null ? stopDraft : server && server.stop_coverage_pct != null ? server.stop_coverage_pct : 85;
+  function syncStop() {
+    const x = server.explore || {}, st = x.connected ? x.status : null;
+    const flying = st && !MISSION_OVER.includes(st.state);
+    const next = stopPct(), runStop = flying ? st.stop_coverage_pct : null;
+    if (document.activeElement !== $('stopRange')) $('stopRange').value = next;
+    $('stopVal').innerHTML = `${Math.round(next)}<small>%</small>`;
+    $('stopVal').classList.toggle('dirty', stopDraft != null && stopDraft !== server.stop_coverage_pct);
+    const cov = st && st.coverage_pct != null ? st.coverage_pct : 0;
+    $('covFill').style.width = Math.max(0, Math.min(100, cov)) + '%';
+    $('runMark').hidden = runStop == null || runStop === next;
+    if (runStop != null) $('runMark').style.left = runStop + '%';
+    $('covNote').textContent = flying
+      ? `${cov.toFixed(0)} % mapped · this mission ends at ${runStop != null ? Math.round(runStop) + ' %' : 'its default'}`
+        + (runStop !== next ? ` · the next one at ${Math.round(next)} %` : '')
+      : stopDraft != null && stopDraft !== server.stop_coverage_pct
+        ? `the next mission ends at ${Math.round(next)} % (sent with the next area)`
+        : 'the next mission ends when this much of its area is mapped';
+  }
+  $('stopRange').addEventListener('input', () => {
+    const v = Math.max(MIN_STOP, Number($('stopRange').value));
+    $('stopRange').value = v; stopDraft = v; syncStop();
+  });
+  $('stopRange').addEventListener('change', () => $('stopRange').blur());
+
   const areaText = m2 => m2 >= 10000 ? `${(m2 / 10000).toFixed(m2 >= 1e5 ? 1 : 2)}<small>ha</small>` : `${Math.round(m2)}<small>m²</small>`;
   function scanNote(text, err = false) { $('scanNote').textContent = text; $('scanNote').className = 'note' + (err ? ' err' : ''); }
   function syncScan() {
     if (!server) return;
     syncPlanner();
+    syncStop();
     const s = scanShown(), m = server.map_area, pts = s ? s.points : [], circle = s ? isCircle(s) : tool === 'circle';
     const crossing = s && !circle && selfCrossing(pts, s.closed);
     const r = circle && pts.length === 2 ? radiusOf(s) : null;
@@ -1089,6 +1143,7 @@
       const out = await res.json();
       if (!res.ok) throw new Error(out.error || res.statusText);
       server.map_area = out; scanDraft = null;
+      if (body.stop_coverage_pct != null) { server.stop_coverage_pct = body.stop_coverage_pct; stopDraft = null; }
       const live = server.explore && server.explore.connected;
       scanMsg = { text: out.shape ? (live ? `sent to the mapping planner, revision ${out.revision}` : `stored only (no mapping planner), revision ${out.revision}`)
         : live ? 'cleared, mapping stopped' : 'cleared' };
@@ -1099,7 +1154,8 @@
   }
   $('scanSend').onclick = () => {
     const d = scanDraft; if (!d || !d.closed) return;
-    sendScan(isCircle(d) ? { circle: { centre: d.points[0], radius_m: Math.round(radiusOf(d) * 10) / 10 } } : { points: d.points });
+    const area = isCircle(d) ? { circle: { centre: d.points[0], radius_m: Math.round(radiusOf(d) * 10) / 10 } } : { points: d.points };
+    sendScan({ ...area, stop_coverage_pct: stopPct() });
   };
   // Another shape drops a draft that was not sent; a stored area stays until Clear.
   for (const b of document.querySelectorAll('.tools .tab')) b.onclick = () => {

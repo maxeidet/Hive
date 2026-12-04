@@ -113,7 +113,7 @@ def test_status_json_and_coverage():
     data = json.loads(Status(EXPLORING, box=box, coverage_pct=80.3, run=2).to_json())
     assert data == {'state': EXPLORING, 'detail': '', 'run': 2, 'coverage_pct': 80.3,
                     'map': None, 'box': {'min': [-5.0, -4.0, 0.5], 'max': [7.0, 8.0, 5.0],
-                                         'alt': 4.0}}
+                                         'alt': 4.0}, 'stop_coverage_pct': None}
     csv = 'Time, Coverage (m3), Coverage (%), Free\n0, 0, 0, 0\n15.2, 280.4, 77.887, 280\n'
     assert last_coverage(csv) == 77.9
     assert last_coverage('Time, Coverage (m3), Coverage (%)\n') is None
@@ -165,3 +165,30 @@ def test_keep_previous_copies_the_saved_map_before_a_run(tmp_path):
     assert sorted(p.name for p in kept) == ['map_colors_prev.npz', 'map_prev.bt']
     assert (tmp_path / 'map_prev.bt').read_bytes() == b'map 1'
     assert (tmp_path / 'map.bt').read_bytes() == b'map 1'  # the run extends it, so it stays
+
+
+def test_the_stop_coverage_goes_from_the_ui_to_the_launch():
+    from swarm_backend.explore.area import Command
+    text = area_command(circle=(10.0, 20.0, 6.0), stop_pct=70)
+    assert json.loads(text)['stop_coverage_pct'] == 70
+    command = parse_command(text)
+    assert command.stop_pct == 70.0
+    assert 'coverage_threshold:=70' in command.launch_args()
+    assert command.launch_args()[:5] == command.box.launch_args()
+    # Without it DAEP keeps its own setting.
+    plain = parse_command(area_command(circle=(10.0, 20.0, 6.0)))
+    assert plain.stop_pct is None and not any('coverage_threshold' in a for a in plain.launch_args())
+    assert isinstance(plain, Command)
+
+
+@pytest.mark.parametrize('bad', [5, 101, 'lots', float('nan')])
+def test_a_bad_stop_coverage_is_refused(bad):
+    data = json.loads(area_command(circle=(10.0, 20.0, 6.0)))
+    data['stop_coverage_pct'] = bad
+    with pytest.raises(ValueError):
+        parse_command(json.dumps(data))
+
+
+def test_the_status_says_where_the_run_stops():
+    assert json.loads(Status(EXPLORING, stop_pct=70.0).to_json())['stop_coverage_pct'] == 70.0
+    assert json.loads(Status().to_json())['stop_coverage_pct'] is None

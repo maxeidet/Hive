@@ -22,11 +22,12 @@ try:
 except ImportError:
     sys.modules['yaml'] = types.ModuleType('yaml')
 
+from swarm_backend.explore.area import DEFAULT_STOP_PCT  # noqa: E402
 from swarm_backend.explore.cube_colors import encode, height_color  # noqa: E402
 from swarm_backend.ui.cubes import CubeStore  # noqa: E402
 from swarm_backend.nodes.operator_ui import STATIC_DIR, make_handler  # noqa: E402
 from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, background,  # noqa: E402
-                                   update_map_area, update_search_area)
+                                   split_stop_coverage, update_map_area, update_search_area)
 
 
 def made_up_cubes(n: int) -> bytes:
@@ -64,6 +65,7 @@ class PreviewUi:
         self.cubes.apply(made_up_cubes(cubes))
         self.area = SearchArea(45.0, 90.0, 150.0)
         self.map_area = MapArea()
+        self.stop_pct = DEFAULT_STOP_PCT
         self.n = drones
         self.events = EventLog()
         self.started = time.monotonic()
@@ -86,6 +88,7 @@ class PreviewUi:
         t = time.monotonic() - self.started
         with self._lock:
             return {'search_area': self.area.to_dict(), 'map_area': self.map_area.to_dict(),
+                    'stop_coverage_pct': self.stop_pct,
                     'drones': [self._drone(i, t) for i in range(self.n)],
                     'explore': {'connected': False, 'status': None},
                     'map': background(STATIC_DIR, self.show_photo), 'events': self.events.after(events_after),
@@ -99,12 +102,16 @@ class PreviewUi:
             return self.area
 
     def set_map_area(self, data: dict) -> MapArea:
+        data, stop_pct = split_stop_coverage(data)
         with self._lock:
             self.map_area = m = update_map_area(self.map_area, data)
+            if stop_pct is not None:
+                self.stop_pct = stop_pct
             self.events.add(time.monotonic() - self.started, 'operator',
                             f'Map area revision {m.revision}' if m.shape else 'Map area cleared',
                             detail=m.describe())
             return m
+
 
 
 def main(argv: list[str] | None = None) -> int:

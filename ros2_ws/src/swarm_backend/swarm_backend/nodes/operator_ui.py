@@ -33,11 +33,12 @@ from pathlib import Path
 from swarm_backend.config import DroneConfig, default_config_path, load_config
 from swarm_backend.explore.area import COMMAND_TOPIC as EXPLORE_COMMAND_TOPIC
 from swarm_backend.explore.area import STATUS_TOPIC as EXPLORE_STATUS_TOPIC
-from swarm_backend.explore.area import area_command
+from swarm_backend.explore.area import DEFAULT_STOP_PCT, area_command
 from swarm_backend.ui.cubes import CubeStore
 from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, attack_view, drone_home,
                                    background, drone_status, drone_view, sdf_origin,
-                                   update_map_area, update_search_area, world_origin)
+                                   split_stop_coverage, update_map_area, update_search_area,
+                                   world_origin)
 
 SEARCH_AREA_TOPIC = '/base/search_area'
 STATIC_DIR = Path(__file__).resolve().parent.parent / 'ui' / 'static'
@@ -193,6 +194,7 @@ class OperatorUi:
         self._lock = threading.Lock()
         self.area = area
         self.map_area = MapArea()
+        self.stop_pct = DEFAULT_STOP_PCT  # coverage at which the next mission ends
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._area_pub = node.create_publisher(String, SEARCH_AREA_TOPIC, latched)
@@ -276,8 +278,10 @@ class OperatorUi:
         with self._lock:
             area = self.area.to_dict()
             map_area = self.map_area.to_dict()
+            stop_pct = self.stop_pct
             events = self.events.after(events_after)
-        return {'search_area': area, 'map_area': map_area, 'drones': views,
+        return {'search_area': area, 'map_area': map_area, 'stop_coverage_pct': stop_pct,
+                'drones': views,
                 'explore': self.explore(),
                 'map': background(STATIC_DIR, self.show_photo),
                 'events': events, 'uptime_s': round(now - self.started, 1)}
@@ -299,20 +303,28 @@ class OperatorUi:
         self._area_pub.publish(self._string(data=json.dumps(self.area.to_dict())))
 
     def set_map_area(self, data: dict) -> MapArea:
+        """Store the area (and the stop coverage, if given) and send it to the exploration
+        node."""
+        data, stop_pct = split_stop_coverage(data)
         with self._lock:
             self.map_area = update_map_area(self.map_area, data)
+            if stop_pct is not None:
+                self.stop_pct = stop_pct
             m = self.map_area
             self._publish_map_area()
             self.events.add(time.monotonic() - self.started, 'operator',
                             f'Map area revision {m.revision}' if m.shape else 'Map area cleared',
-                            detail=m.describe())
-        self._log.info(f'Map area {m.revision}: {m.describe() or "none"}')
+                            detail=m.describe() + (f', stop at {self.stop_pct:g} %'
+                                                   if m.shape else ''))
+        self._log.info(f'Map area {m.revision}: {m.describe() or "none"}'
+                       + (f', stop at {self.stop_pct:g} % coverage' if m.shape else ''))
         return m
 
     def _publish_map_area(self) -> None:
         """Send the map area to the exploration node: start mapping it, or stop if cleared."""
         m = self.map_area
-        self._explore_pub.publish(self._string(data=area_command(m.points, m.circle)))
+        self._explore_pub.publish(self._string(
+            data=area_command(m.points, m.circle, stop_pct=self.stop_pct)))
 
     def _on_explore_status(self, msg) -> None:
         try:
