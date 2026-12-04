@@ -6,7 +6,7 @@
 # Run it in tmux too (docker exec -it needs a terminal):
 #   tmux new -d -s gen 'training/gen_shadow_set.sh > /scratch/$USER/hive_shadow/gen.log 2>&1'
 # Resumable: a finished run (DONE file) is skipped, an unfinished one goes on where it stopped,
-# and a crashed run is retried up to 5 times. Split by run: s01..s08 train, v01 v02 val,
+# and a crashed run is retried up to 30 times. Split by run: s01..s08 train, v01 v02 val,
 # t01 t02 test. The test runs keep to a sector of sun azimuths (150-210 degrees) the other
 # runs never use, and to different elevations.
 # Usage: training/gen_shadow_set.sh [COUNT_TRAIN=500] [COUNT_EVAL=300]
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/../ros2_ws/src/swarm_backend"
 SKIP="--sun-az-skip 150 210"
 run() {  # NAME COUNT SEED [extra args]
   local name="$1" count="$2" seed="$3"; shift 3
-  for attempt in 1 2 3 4 5; do
+  for attempt in $(seq 1 30); do
     ./mount-backend.sh gendata --run "$name" --count "$count" --seed "$seed" --out "$OUT" --resume "$@" \
       && [ -e "$OUT/$name/DONE" ] && return 0
     echo "run $name failed (attempt $attempt), retrying"; sleep 20
