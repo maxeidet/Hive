@@ -13,6 +13,10 @@ a stop, for the exploration node (`mount-backend.sh explorenode`, explore/area.p
 flies it with DAEP. The page shows what that node says on /explore/status. Without the node
 running the area is only stored.
 
+At startup it loads the last saved 3D map (data/map_colors.npz, --map-colors), so the page
+shows it before any mapping run; a run that starts replaces it with its own, which begins
+from the same file.
+
     python3 -m swarm_backend.nodes.operator_ui --config <swarm.yaml> [--port 8090]
 
 Open http://localhost:8090 on the host (the container publishes the port).
@@ -173,9 +177,11 @@ class OperatorUi:
     """
 
     def __init__(self, node, drones: tuple[DroneConfig, ...], area: SearchArea,
-                 hostile_id: int | None = None, show_photo: bool = False):
+                 hostile_id: int | None = None, show_photo: bool = False,
+                 saved_map: Path | None = None):
         """`hostile_id`: the drone that plays the target in the simulation (attack.target_id);
-        the page draws it as a hostile. `show_photo`: draw the aerial photo under the map."""
+        the page draws it as a hostile. `show_photo`: draw the aerial photo under the map.
+        `saved_map`: the colours file of the last mapping run, shown until a run sends cubes."""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
@@ -203,11 +209,25 @@ class OperatorUi:
         self._log = node.get_logger()
         self.events = EventLog()
         self.started = time.monotonic()
+        if saved_map is not None:
+            self._load_saved_map(saved_map)
         self.world = None  # the running Gazebo world's name, once known
         self.world_latlon = None  # (lat, lon) of its (0, 0), from its SDF
         self._publish_area()
         node.create_timer(1.0 / EVENT_RATE_HZ, self._update_events)
         threading.Thread(target=self._watch_world, daemon=True).start()
+
+    def _load_saved_map(self, path: Path) -> None:
+        if not path.is_file():
+            self._log.info(f'No saved 3D map at {path}: the map shows what a mapping run sends')
+            return
+        try:
+            n = self.cubes.load(path)
+        except (OSError, KeyError, ValueError) as e:
+            self._log.warning(f'Could not load the saved 3D map {path}: {e}')
+            return
+        self._log.info(f'Showing the saved 3D map: {n} cubes from {path}')
+        self.events.add(0.0, 'operator', 'Saved 3D map loaded', detail=f'{n} cubes from {path.name}')
 
     def _watch_world(self) -> None:
         """Keep world_latlon to the running world's own origin. Without it the origin is
@@ -397,6 +417,9 @@ def main(argv: list[str] | None = None) -> int:
                              'section\'s search_heading_deg)')
     parser.add_argument('--width', type=float, default=90.0, help='first arc width, degrees')
     parser.add_argument('--radius', type=float, default=150.0, help='first arc radius, metres')
+    parser.add_argument('--map-colors', type=Path, default=Path('data/map_colors.npz'),
+                        help='the last mapping run\'s saved 3D map, shown at startup (default: '
+                             'data/map_colors.npz, where explorenode saves it)')
     parser.add_argument('--show-photo', action='store_true',
                         help='draw the aerial photo of the world under the map (default: plain grey)')
     args = parser.parse_args(argv)
@@ -412,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     rclpy.init()
     node = rclpy.create_node('operator_ui')
     ui = OperatorUi(node, config.drones, area, hostile_id=config.attack.target_id,
-                    show_photo=args.show_photo)
+                    show_photo=args.show_photo, saved_map=args.map_colors.resolve())
     server = ThreadingHTTPServer(('0.0.0.0', args.port), make_handler(ui))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

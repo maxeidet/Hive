@@ -32,6 +32,25 @@ class CubeStore:
         self._from = self._version  # pages older than this get everything
         self._node_version: int | None = None
 
+    def load(self, path) -> int:
+        """Show the cubes a mapping run saved (explore/map_colors.py save()), so the last map
+        is there before any run sends its own. A run that starts later sends its full set,
+        which replaces these. The number of cubes; raises OSError, KeyError or ValueError on a
+        file that cannot be read."""
+        with np.load(path) as saved:
+            keys, rgb, seen = saved['keys'], saved['rgb'], saved['seen']
+        if not len(keys) == len(rgb) == len(seen):
+            raise ValueError('keys, rgb and seen differ in length')
+        rows = np.column_stack([np.asarray(rgb, np.uint8).reshape(-1, 3),
+                                np.asarray(seen, bool)]).astype(int).tolist()
+        cubes = {i: tuple(v) for i, v in zip(key_ids(keys).tolist(), rows)}
+        with self._lock:
+            self._cubes = cubes
+            self._version += 1
+            self._log.clear()
+            self._from = self._version  # every page gets the whole map
+        return len(cubes)
+
     def apply(self, data: bytes) -> None:
         try:
             d = decode(data)
