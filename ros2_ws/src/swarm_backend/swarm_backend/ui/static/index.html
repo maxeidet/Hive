@@ -986,6 +986,12 @@
   // The exploration node (mount-backend.sh explorenode) as /explore/status reports it.
   const EXPLORE_STATES = { idle: 'ready', starting: 'starting', taking_off: 'taking off', flying_to_area: 'flying to the area',
     exploring: 'exploring', landing: 'landing', done: 'done', stopping: 'stopping', stopped: 'stopped', failed: 'failed' };
+  // No mission in the air: the drone has landed (or none was sent), so a new area can be drawn and sent.
+  const MISSION_OVER = ['idle', 'done', 'stopped', 'failed'];
+  function missionOver() {
+    const x = server && server.explore, st = x && x.status;
+    return !x || !x.connected || !st || MISSION_OVER.includes(st.state);
+  }
   function syncPlanner() {
     const x = server.explore || {}, st = x.status;
     let text, cls = '', title = 'mount-backend.sh explorenode maps the area sent here with DAEP';
@@ -1031,6 +1037,8 @@
     else if (scanDraft && !scanDraft.closed) scanNote(circle ? (pts.length ? 'click where the edge should be' : start)
       : pts.length < 3 ? 'click the map to add corners' : 'click the first corner to close');
     else if (scanDraft) scanNote(circle && r < 3 ? 'the radius must be at least 3 m' : 'not sent yet', circle && r < 3);
+    else if (m.shape && server.explore && server.explore.connected && missionOver())
+      scanNote('mission over · click the map to draw the next area (it adds to the same map)');
     else if (m.shape) scanNote(`stored, drag a ${circle ? 'handle' : 'corner'} to change it`);
     else scanNote(start);
   }
@@ -1043,8 +1051,13 @@
   function addCorner(x, y) {
     const shown = scanShown();
     if (shown && shown.closed) {
-      if (cornerAt(x, y) == null) { scanMsg = { text: 'Clear to draw a new area' }; syncScan(); }
-      return;
+      if (cornerAt(x, y) != null) return;
+      if (scanDraft || !missionOver()) {
+        scanMsg = { text: scanDraft ? 'Clear to draw a new area' : 'the drone is mapping this area: Clear stops it' };
+        syncScan(); return;
+      }
+      // The last mission is over: this click starts the next area; the map keeps growing.
+      scanMsg = null; scanDraft = { shape: tool, points: [], closed: false };
     }
     const d = editScan(), pts = d.points, px = pts.map(([n, e]) => toPx(n, e));
     if (isCircle(d)) {  // first click the centre, second the edge
@@ -1093,7 +1106,7 @@
     if (tool === b.dataset.tool) return;
     tool = b.dataset.tool; scanMsg = null;
     if (scanDraft) scanDraft = null;
-    if (server && server.map_area.shape) scanMsg = { text: 'Clear to draw a new area' };
+    if (server && server.map_area.shape && !missionOver()) scanMsg = { text: 'the drone is mapping this area: Clear stops it' };
     syncScan();
   };
   $('scanUndo').onclick = undoScan;
