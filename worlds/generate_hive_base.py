@@ -10,8 +10,15 @@ Slumpen är seedad, så samma skript ger alltid samma värld.
 """
 
 import math
+import os
 import random
 from pathlib import Path
+
+# Skuggor: HIVE_SHADOWS=1 (standard) slår på solens skuggor och scenens skuggor; HIVE_SHADOWS=0
+# ger den gamla skuggfria världen (snabbare att rendera). HIVE_AMBIENT sätter omgivningsljuset
+# (standard 0.55 0.58 0.6; lägre ger mörkare, tydligare skuggor).
+SHADOWS = os.environ.get("HIVE_SHADOWS", "1") != "0"
+AMBIENT = os.environ.get("HIVE_AMBIENT", "0.55 0.58 0.6")
 
 OUT = Path(__file__).with_name("hive_base.sdf")
 rng = random.Random(206)
@@ -590,15 +597,15 @@ HEADER = """<?xml version="1.0" ?>
     </plugin>
 
     <scene>
-      <ambient>0.55 0.58 0.6</ambient>
+      <ambient>{AMBIENT}</ambient>
       <background>0.62 0.72 0.82</background>
       <sky></sky>
-      <shadows>true</shadows>
+      <shadows>{SHADOWS}</shadows>
     </scene>
 
     <!-- Låg nordisk sol -->
     <light type="directional" name="sun">
-      <cast_shadows>true</cast_shadows>
+      <cast_shadows>{SHADOWS}</cast_shadows>
       <pose>0 0 50 0 0 0</pose>
       <diffuse>1 0.95 0.85 1</diffuse>
       <specular>0.3 0.3 0.3 1</specular>
@@ -619,5 +626,5 @@ FOOTER = """
 </sdf>
 """
 
-OUT.write_text(HEADER + "".join(m.sdf() for m in models) + FOOTER)
+OUT.write_text(HEADER.replace("{AMBIENT}", AMBIENT).replace("{SHADOWS}", str(SHADOWS).lower()) + "".join(m.sdf() for m in models) + FOOTER)
 print(f"Wrote {OUT} ({placed} trees, {sum(m.n for m in models)} parts)")
