@@ -146,3 +146,11 @@ def test_a_crash_ends_the_run_even_if_the_drone_stays_armed():
     assert not p.finished_flying
     p.line('[INFO] [daep_bridge-8]: process has finished cleanly [pid 7]')
     assert p.finished_flying and 'crashed' in p.failure
+
+
+def test_a_dead_colour_node_does_not_stop_the_flight():
+    p = Progress(Status(state=EXPLORING))
+    p.line('[ERROR] [map_colors-2]: process has died [pid 7, exit code -9, cmd ...]')
+    assert not p.return_now and p.status.state == EXPLORING
+    p.line('[ERROR] [rrt-5]: process has died [pid 8, exit code -6, cmd ...]')
+    assert p.return_now

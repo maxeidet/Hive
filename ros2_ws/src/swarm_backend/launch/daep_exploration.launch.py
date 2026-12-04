@@ -107,6 +107,12 @@ def nodes(context):
                  '--max-range', arg('map_range'), '--resolution', arg('map_resolution'),
                  *(['--box', *map_box] if map_box else [])],
             output='screen', condition=IfCondition(arg('mapping'))),
+        # The cubes' colours, from the gimbal camera, for the operator UI.
+        ExecuteProcess(
+            cmd=['prlimit', '--as=4000000000', 'python3', '-m', 'swarm_backend.explore.map_colors',
+                 '--id', drone_id, '--ns', map_ns, '--resolution', arg('map_resolution')],
+            name='map_colors', additional_env={'OPENBLAS_NUM_THREADS': '2'},
+            output='screen', condition=IfCondition(arg('all_around'))),
         daep_node('pig.py', extra_params=[[config, '/pig_config.yaml']]),
         daep_node('dfm.py', extra_params=[[config, '/dfm_config.yaml']]),
         daep_node('aeplanner_node', remappings=octomap, max_gb=20),

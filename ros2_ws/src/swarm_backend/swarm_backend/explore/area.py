@@ -164,7 +164,8 @@ _ENDED_EARLY = re.compile(r'Exploration ended early: (.*)')
 _RETURNING = re.compile(r'daep\.px4_bridge\]: Returning to the take-off point')
 _MAP_SAVED = re.compile(r'Map saved: (\S+)')
 _LANDED = re.compile(r'daep\.px4_bridge\.drone\d+\]: disarmed')
-_DIED = re.compile(r'\[ERROR\] \[([\w.]+)-\d+\]: process has died')
+# The colour node only makes the map prettier: the flight goes on without it.
+_DIED = re.compile(r'\[ERROR\] \[(?!map_colors-)([\w.]+)-\d+\]: process has died')
 
 
 @dataclass
