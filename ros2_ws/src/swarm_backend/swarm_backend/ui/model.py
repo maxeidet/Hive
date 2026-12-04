@@ -352,6 +352,11 @@ def load_map(folder) -> dict | None:
     return {**extent, 'world': info.get('world'), 'version': int(png.stat().st_mtime)}
 
 
+def background(folder, show_photo: bool) -> dict | None:
+    """load_map's answer if the operator may see the photo: by default the area is unknown."""
+    return load_map(folder) if show_photo else None
+
+
 # --- Event log -------------------------------------------------------------------------
 # What happened during the run, for the operator: found by comparing each drone's view
 # with the one before, so no other node has to send anything. Kinds, for the page's

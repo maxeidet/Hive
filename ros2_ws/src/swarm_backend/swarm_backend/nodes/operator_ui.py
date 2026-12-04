@@ -30,8 +30,9 @@ from swarm_backend.config import DroneConfig, default_config_path, load_config
 from swarm_backend.explore.area import COMMAND_TOPIC as EXPLORE_COMMAND_TOPIC
 from swarm_backend.explore.area import STATUS_TOPIC as EXPLORE_STATUS_TOPIC
 from swarm_backend.explore.area import area_command
+from swarm_backend.ui.cubes import CubeStore
 from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, attack_view, drone_home,
-                                   drone_status, drone_view, load_map, sdf_origin,
+                                   background, drone_status, drone_view, sdf_origin,
                                    update_map_area, update_search_area, world_origin)
 
 SEARCH_AREA_TOPIC = '/base/search_area'
@@ -172,15 +173,17 @@ class OperatorUi:
     """
 
     def __init__(self, node, drones: tuple[DroneConfig, ...], area: SearchArea,
-                 hostile_id: int | None = None):
+                 hostile_id: int | None = None, show_photo: bool = False):
         """`hostile_id`: the drone that plays the target in the simulation (attack.target_id);
-        the page draws it as a hostile."""
+        the page draws it as a hostile. `show_photo`: draw the aerial photo under the map."""
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
         from std_msgs.msg import String
 
         self._string = String
         self.monitors = [DroneMonitor(node, d) for d in drones]
         self.hostile_id = hostile_id
+        self.show_photo = show_photo
+        self.cubes = CubeStore()  # the 3D map's cubes, from explore/map_colors.py
         self._lock = threading.Lock()
         self.area = area
         self.map_area = MapArea()
@@ -192,6 +195,11 @@ class OperatorUi:
         self._explore_pub = node.create_publisher(String, EXPLORE_COMMAND_TOPIC, 10)
         self.explore_status = None  # the exploration node's last /explore/status, parsed
         node.create_subscription(String, EXPLORE_STATUS_TOPIC, self._on_explore_status, latched)
+        from std_msgs.msg import UInt8MultiArray
+        from swarm_backend.explore.map_colors import CUBES_TOPIC, FULL_TOPIC
+        for topic, qos in ((CUBES_TOPIC, 10), (FULL_TOPIC, latched)):
+            node.create_subscription(UInt8MultiArray, topic,
+                                     lambda m: self.cubes.apply(bytes(m.data)), qos)
         self._log = node.get_logger()
         self.events = EventLog()
         self.started = time.monotonic()
@@ -251,7 +259,7 @@ class OperatorUi:
             events = self.events.after(events_after)
         return {'search_area': area, 'map_area': map_area, 'drones': views,
                 'explore': self.explore(),
-                'map': load_map(STATIC_DIR),
+                'map': background(STATIC_DIR, self.show_photo),
                 'events': events, 'uptime_s': round(now - self.started, 1)}
 
     def set_search_area(self, data: dict) -> SearchArea:
@@ -309,9 +317,24 @@ def events_after(path: str) -> int:
         return 0
 
 
+def cubes_after(path: str) -> int:
+    """The `after` query parameter of /api/cubes, 0 if missing or bad."""
+    from urllib.parse import parse_qs, urlsplit
+    try:
+        return max(0, int(parse_qs(urlsplit(path).query).get('after', ['0'])[0]))
+    except ValueError:
+        return 0
+
+
+def scripts() -> dict[str, Path]:
+    """The page's scripts by request path; nothing else in the folder is handed out."""
+    return {'/cubes3d.js': STATIC_DIR / 'cubes3d.js',
+            **{f'/vendor/{p.name}': p for p in (STATIC_DIR / 'vendor').glob('*.js')}}
+
+
 def make_handler(ui):
-    """`ui`: anything with state(events_after), set_search_area(data) and
-    set_map_area(data), like OperatorUi."""
+    """`ui`: anything with state(events_after), set_search_area(data), set_map_area(data),
+    cubes and show_photo, like OperatorUi."""
     setters = {'/api/search_area': lambda ui, data: ui.set_search_area(data),
                '/api/map_area': lambda ui, data: ui.set_map_area(data)}
 
@@ -320,7 +343,12 @@ def make_handler(ui):
         def do_GET(self):
             if self.path in ('/', '/index.html'):
                 self._send(200, (STATIC_DIR / 'index.html').read_bytes(), 'text/html')
-            elif self.path.split('?')[0] == '/map.png' and (STATIC_DIR / 'map.png').is_file():
+            elif self.path.split('?')[0] == '/api/cubes':
+                self._send(200, ui.cubes.since(cubes_after(self.path)), 'application/octet-stream')
+            elif self.path in scripts():
+                self._send(200, scripts()[self.path].read_bytes(), 'text/javascript')
+            elif (self.path.split('?')[0] == '/map.png' and ui.show_photo
+                  and (STATIC_DIR / 'map.png').is_file()):
                 self._send(200, (STATIC_DIR / 'map.png').read_bytes(), 'image/png')
             elif self.path.split('?')[0] == '/api/state':
                 self._json(200, ui.state(events_after(self.path)))
@@ -369,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
                              'section\'s search_heading_deg)')
     parser.add_argument('--width', type=float, default=90.0, help='first arc width, degrees')
     parser.add_argument('--radius', type=float, default=150.0, help='first arc radius, metres')
+    parser.add_argument('--show-photo', action='store_true',
+                        help='draw the aerial photo of the world under the map (default: plain grey)')
     args = parser.parse_args(argv)
 
     config = load_config(args.config or default_config_path())
@@ -381,7 +411,8 @@ def main(argv: list[str] | None = None) -> int:
 
     rclpy.init()
     node = rclpy.create_node('operator_ui')
-    ui = OperatorUi(node, config.drones, area, hostile_id=config.attack.target_id)
+    ui = OperatorUi(node, config.drones, area, hostile_id=config.attack.target_id,
+                    show_photo=args.show_photo)
     server = ThreadingHTTPServer(('0.0.0.0', args.port), make_handler(ui))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()

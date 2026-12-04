@@ -7,7 +7,7 @@ Run on the host, from ros2_ws/src/swarm_backend:
 
     python3 -m swarm_backend.ui.preview [--port 8091] [--drones 3]
 
-Then open http://localhost:8091. The background map is ui/static/map.png if there is one.
+Then open http://localhost:8091. --show-photo draws ui/static/map.png under it.
 """
 import argparse
 import math
@@ -22,15 +22,46 @@ try:
 except ImportError:
     sys.modules['yaml'] = types.ModuleType('yaml')
 
+from swarm_backend.explore.cube_colors import encode, height_color  # noqa: E402
+from swarm_backend.ui.cubes import CubeStore  # noqa: E402
 from swarm_backend.nodes.operator_ui import STATIC_DIR, make_handler  # noqa: E402
-from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, load_map,  # noqa: E402
+from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, background,  # noqa: E402
                                    update_map_area, update_search_area)
+
+
+def made_up_cubes(n: int) -> bytes:
+    """About n cubes: ground around (north 30, east 30) with a road, and trees; the half of it
+    towards the east has not been seen by the camera."""
+    import numpy as np
+    side = max(4, int(math.sqrt(n * 0.6)))
+    g = np.stack(np.meshgrid(np.arange(side), np.arange(side)), -1).reshape(-1, 2)
+    ground = np.column_stack([g, np.zeros(len(g), int)])
+    rgb = np.tile([88, 118, 62], (len(g), 1))
+    rgb[abs(g[:, 1] - side // 3) < 8] = (120, 116, 108)
+    rng = np.random.default_rng(3)
+    trees = [ground]
+    colors = [rgb]
+    while sum(map(len, trees)) < n:
+        h, r = int(rng.integers(12, 40)), 6
+        p = rng.integers(-r, r + 1, (500, 3))
+        p = np.unique(p[(p ** 2).sum(axis=1) <= r * r], axis=0) + [*rng.integers(0, side, 2), h]
+        trunk = np.array([[p[0, 0] + r, p[0, 1], z] for z in range(1, h)])
+        trees += [p, trunk]
+        colors += [np.tile([46, 92, 40], (len(p), 1)), np.tile([96, 70, 44], (len(trunk), 1))]
+    keys, first = np.unique(np.concatenate(trees) + [120 - side // 2, 120 - side // 2, 0],
+                            axis=0, return_index=True)
+    rgb, seen = np.concatenate(colors)[first], keys[:, 0] < 120
+    rgb[~seen] = height_color(keys[~seen, 2] * 0.25)
+    return encode(1, True, keys, rgb, seen, np.zeros((0, 3), int))
 
 
 class PreviewUi:
     """Stands in for OperatorUi: same state() and setters, made-up drones."""
 
-    def __init__(self, drones: int):
+    def __init__(self, drones: int, cubes: int = 5000, show_photo: bool = False):
+        self.show_photo = show_photo
+        self.cubes = CubeStore()
+        self.cubes.apply(made_up_cubes(cubes))
         self.area = SearchArea(45.0, 90.0, 150.0)
         self.map_area = MapArea()
         self.n = drones
@@ -57,7 +88,7 @@ class PreviewUi:
             return {'search_area': self.area.to_dict(), 'map_area': self.map_area.to_dict(),
                     'drones': [self._drone(i, t) for i in range(self.n)],
                     'explore': {'connected': False, 'status': None},
-                    'map': load_map(STATIC_DIR), 'events': self.events.after(events_after),
+                    'map': background(STATIC_DIR, self.show_photo), 'events': self.events.after(events_after),
                     'uptime_s': round(t, 1)}
 
     def set_search_area(self, data: dict) -> SearchArea:
@@ -80,8 +111,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('--port', type=int, default=8091)
     parser.add_argument('--drones', type=int, default=3, help='made-up drones circling the base')
+    parser.add_argument('--cubes', type=int, default=5000, help='made-up cubes of a 3D map')
+    parser.add_argument('--show-photo', action='store_true', help='draw the aerial photo')
     args = parser.parse_args(argv)
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(PreviewUi(args.drones)))
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(PreviewUi(args.drones, args.cubes, args.show_photo)))
     server.daemon_threads = True
     print(f'Operator UI preview (no ROS) on http://localhost:{args.port}. Ctrl-C stops it.',
           flush=True)

@@ -38,6 +38,7 @@ from swarm_backend.swarm.patrol import PatrolAction  # noqa: E402
 from swarm_backend.evaluation.attack_scenario import (  # noqa: E402
     ClosestApproach, Inbound, inbound_path)
 from swarm_backend.intercept.detection import REALISTIC, FakeDetector  # noqa: E402
+from swarm_backend.ui.cubes import CubeStore  # noqa: E402
 from swarm_backend.nodes.operator_ui import STALE_S, STATIC_DIR, make_handler  # noqa: E402
 from swarm_backend.px4.drone import Drone  # noqa: E402
 from swarm_backend.ui.model import (  # noqa: E402
@@ -135,6 +136,7 @@ class Preview:
 
     def __init__(self, config, rate: float):
         self.config = config.attack
+        self.show_photo, self.cubes = True, CubeStore()
         self.surveillance = s = config.surveillance
         self.rate = rate
         self.hostile_id = self.config.target_id

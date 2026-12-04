@@ -4,13 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hive Operator</title>
+<script type="importmap">{"imports": {"three": "/vendor/three.module.min.js"}}</script>
 <style>
   /* One dark theme. The map fills the window; the panels float over it as frosted glass.
      Colour only where it means something: blue friendlies, red hostile, green search
      sector, lavender the area to map, amber cautions. */
   :root {
     color-scheme: dark;
-    --bg: #0a1113;
+    --bg: #0a1113; --ground: #2b2e31;
     --glass: rgba(18, 29, 32, 0.58);
     --glass-2: rgba(27, 41, 45, 0.66);
     --glass-hi: linear-gradient(160deg, rgba(255, 255, 255, .13), rgba(255, 255, 255, .03) 55%);
@@ -27,6 +28,7 @@
   html, body { height: 100%; margin: 0; }
   body { background: var(--bg); color: var(--text); font: 13px/1.45 var(--sans); overflow: hidden; -webkit-font-smoothing: antialiased; }
   #map { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #gl { position: fixed; pointer-events: none; display: block; }
   .vignette { position: fixed; inset: 0; pointer-events: none; background: radial-gradient(ellipse at 55% 50%, transparent 45%, rgba(0, 0, 0, .5) 100%); }
 
   .hud { position: fixed; inset: 0; display: grid; gap: var(--gap); padding: var(--gap); pointer-events: none;
@@ -206,6 +208,11 @@
   .legend span[hidden] { display: none; }
   .opacity { display: flex; align-items: center; gap: 8px; padding: 0 12px 0 10px; font-size: 11px; color: var(--muted); }
   .opacity[hidden] { display: none; }
+  .ico[hidden] { display: none; }
+  .mapctl .ico[aria-pressed=true] { background: rgba(255, 255, 255, .16); }
+  #tilt { font-size: 12px; font-weight: 600; }
+  #gl[hidden] { display: none; }
+  body.tilted .tools, body.tilted #scanSend, body.tilted #scanUndo, body.tilted #scanClear { opacity: .4; pointer-events: none; }
   input[type=range] { accent-color: var(--text); width: 80px; }
 
   .callout { position: fixed; z-index: 2; pointer-events: none; padding: 9px 12px; border-radius: 12px; min-width: 150px; left: 0; top: 0; }
@@ -236,6 +243,7 @@
 </style>
 </head>
 <body>
+<canvas id="gl" aria-hidden="true" hidden></canvas>
 <canvas id="map" aria-label="Map of the drones and the search sector, north up"></canvas>
 <div class="vignette"></div>
 <div class="callout glass" id="callout" hidden></div>
@@ -321,6 +329,8 @@
       <button class="ico" id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
       <button class="ico" id="zoomFit" title="Centre on the base and fit the sector and drones" aria-label="Centre on the base and fit the sector and drones">◎</button>
       <button class="ico" id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+      <button class="ico" id="tilt" hidden aria-pressed="false" title="3D view (T): drag to turn, right-drag to move, wheel to zoom" aria-label="3D view">3D</button>
+      <button class="ico" id="byHeight" hidden aria-pressed="false" title="Colour the cubes by height instead of as the camera saw them" aria-label="Colour by height">↕</button>
       <label class="opacity" id="mapField" hidden title="">Map <input type="range" id="mapAlpha" min="0" max="100" step="5" value="65"></label>
     </div>
     <div class="legend glass">
@@ -364,6 +374,8 @@
   const history = {};   // drone id -> [values] for the sparkline
   const motion = {};    // drone id -> {from: [n, e], to: [n, e], t}: positions glide between polls
   let mapImg = null, mapVersion = null;
+  let cubes = null;             // the 3D map (cubes3d.js), null without WebGL
+  let tilted = false;           // the 3D view is on: look only, no drawing
   let view = { cx: 0, cy: 0, scale: 1 };
   let events = [], lastEventId = 0, lastUptime = 0, filter = 'all', freshIds = new Set();
   // Map area tab: the polygon or circle a drone should scan into the 3D map. A circle is
@@ -470,10 +482,13 @@
   // ---- the map ------------------------------------------------------------------------
   function draw() {
     const r = canvas.getBoundingClientRect(), W = r.width, H = r.height;
-    ctx.fillStyle = css('--bg'); ctx.fillRect(0, 0, W, H);
+    if (cubes) ctx.clearRect(0, 0, W, H);
+    else { ctx.fillStyle = css('--ground'); ctx.fillRect(0, 0, W, H); }
     if (!server) return;
     const f = freeRect();
     fitView(f);
+    if (cubes) drawCubes(r, W, H);
+    if (tilted) return;
     const a = area(), [bx, by] = toPx(a.centre[0], a.centre[1]), now = performance.now() / 1000;
     const glow = ctx.createRadialGradient(bx, by, 0, bx, by, Math.max(W, H) * 0.7);  // a teal haze around the base
     glow.addColorStop(0, 'rgba(60,120,125,.16)'); glow.addColorStop(1, 'rgba(60,120,125,0)');
@@ -681,6 +696,25 @@
     }
     ctx.fillStyle = c; ctx.beginPath(); ctx.moveTo(0, -4.5); ctx.lineTo(3.5, 3.5); ctx.lineTo(-3.5, 3.5); ctx.closePath(); ctx.fill();
     ctx.restore();
+  }
+
+  // The 3D map on its own canvas, under this one.
+  function drawCubes(r, W, H) {
+    const st = cubes.canvas.style;
+    st.left = r.left + 'px'; st.top = r.top + 'px'; st.width = W + 'px'; st.height = H + 'px';
+    const shown = server.drones.filter(d => d.north != null && d.altitude != null);
+    const sc = scanShown();
+    cubes.scene.setScene(shown.map(d => { const [north, east] = pos(d);
+      return { id: d.id, north, east, altitude: d.altitude, heading_deg: ang(d, 'heading_deg'), color: trackColor(d) }; }),
+      sc ? { shape: sc.shape, points: sc.points } : null);
+    cubes.scene.draw(view, W, H, tilted);
+    if (!tilted) return;
+    ctx.font = '600 11px ' + css('--sans');
+    for (const d of shown) {
+      const [n, e] = pos(d), at = cubes.scene.toScreen(n, e, d.altitude + 1.5, W, H);
+      if (at) { ctx.fillStyle = trackColor(d); ctx.globalAlpha = stale(d) ? 0.35 : 1; ctx.fillText(callsign(d), at[0] + 8, at[1] - 6); }
+    }
+    ctx.globalAlpha = 1;
   }
 
   // The world from above, under everything else: desaturated, faded by the Map slider.
@@ -1065,18 +1099,59 @@
   $('scanUndo').onclick = undoScan;
   $('scanClear').onclick = () => { const had = server.map_area.shape; scanDraft = null; scanMsg = null; if (had) sendScan({ points: [] }); else syncScan(); };
   document.addEventListener('keydown', ev => {
-    if (mode !== 'map' || ev.target.closest('input, textarea, [contenteditable]')) return;
+    if (mode !== 'map' || tilted || ev.target.closest('input, textarea, [contenteditable]')) return;
     if (ev.key === 'Backspace' || ev.key === 'Delete') { ev.preventDefault(); undoScan(); }
     else if (ev.key === 'Enter' && !$('scanSend').disabled) $('scanSend').click();
     else if (ev.key === 'Escape' && scanDraft) { scanDraft = null; scanMsg = null; syncScan(); }
   });
+
+  // ---- the 3D map -----------------------------------------------------------------------
+  function setTilt(on) {
+    if (!cubes || !server) return;
+    tilted = on;
+    const f = freeRect(), m = middle(), [n, e] = toWorld(...m);
+    cubes.scene.tilt(on, [n, e], f.h / view.scale);
+    document.body.classList.toggle('tilted', on);
+    $('tilt').setAttribute('aria-pressed', String(on)); $('tilt').textContent = on ? '2D' : '3D';
+    drag = null; press = null; scanCorner = null; hoverPx = null;
+    canvas.style.cursor = on ? 'move' : mode === 'map' ? 'crosshair' : 'grab';
+    scanMsg = on && mode === 'map' ? { text: 'Top view to draw' } : null;
+    syncScan(); draw();
+  }
+  $('tilt').onclick = () => setTilt(!tilted);
+  $('byHeight').onclick = () => {
+    const on = !cubes.scene.byHeight;
+    cubes.scene.setByHeight(on); $('byHeight').setAttribute('aria-pressed', String(on)); draw();
+  };
+  document.addEventListener('keydown', ev => {
+    if (ev.key.toLowerCase() !== 't' || ev.ctrlKey || ev.metaKey || ev.altKey || ev.target.closest('input, textarea, [contenteditable]')) return;
+    setTilt(!tilted);
+  });
+  async function pollCubes() {
+    try {
+      const res = await fetch('/api/cubes?after=' + cubes.scene.version, { cache: 'no-store' });
+      if (res.ok) cubes.scene.apply(await res.arrayBuffer());
+      if (REDUCED) draw();
+    } catch (e) { /* the UI node is restarting: try again */ }
+    setTimeout(pollCubes, 1000);
+  }
+  // cubes3d.js calls this when three.js has loaded; without WebGL the flat map goes on alone.
+  window.hiveStart3D = Cubes3D => {
+    if (!Cubes3D.supported()) return;
+    const gl = $('gl');
+    try { cubes = { canvas: gl, scene: new Cubes3D(gl, canvas) }; } catch (e) { cubes = null; return; }
+    if (REDUCED) cubes.scene.controls.addEventListener('change', () => draw());
+    gl.addEventListener('webglcontextlost', () => { if (tilted) setTilt(false); cubes = null; gl.hidden = $('tilt').hidden = $('byHeight').hidden = true; draw(); });
+    gl.hidden = $('tilt').hidden = $('byHeight').hidden = false;
+    pollCubes();
+  };
 
   // ---- tabs: Operations (search sector, drones) and Map area -----------------------------
   function setMode(m) {
     mode = m === 'map' ? 'map' : 'ops';
     document.body.classList.toggle('mapping', mode === 'map');
     for (const t of document.querySelectorAll('.tab[data-mode]')) t.setAttribute('aria-selected', String(t.dataset.mode === mode));
-    drag = null; press = null; scanCorner = null; hoverPx = null; canvas.style.cursor = mode === 'map' ? 'crosshair' : 'grab';
+    drag = null; press = null; scanCorner = null; hoverPx = null; canvas.style.cursor = tilted ? 'move' : mode === 'map' ? 'crosshair' : 'grab';
     try { localStorage.setItem('hive.tab', mode); } catch (e) { /* no storage */ }
     syncScan();
   }
@@ -1091,7 +1166,7 @@
   // Drag a sector handle to edit the sector; drag anywhere else to move the map.
   // On the map tab a click adds a corner and a corner can be dragged instead.
   canvas.addEventListener('pointerdown', ev => {
-    if (!server || ev.button > 0) return;
+    if (!server || ev.button > 0 || tilted) return;
     const [x, y] = pointer(ev);
     if (mode === 'map') {
       scanCorner = cornerAt(x, y);
@@ -1107,6 +1182,7 @@
     canvas.style.cursor = 'grabbing';
   });
   canvas.addEventListener('pointermove', ev => {
+    if (tilted) return;
     const [x, y] = pointer(ev);
     if (mode === 'map') {
       hoverPx = [x, y];
@@ -1139,14 +1215,15 @@
       editDraft({ width_deg: Math.max(10, Math.min(180, Math.round(2 * Math.abs(wrap(b - a.heading_deg))))) });
     }
   });
-  const endDrag = () => { drag = null; press = null; scanCorner = null; canvas.style.cursor = mode === 'map' ? 'crosshair' : 'grab'; };
+  const endDrag = () => { if (tilted) return; drag = null; press = null; scanCorner = null; canvas.style.cursor = mode === 'map' ? 'crosshair' : 'grab'; };
   canvas.addEventListener('pointerup', ev => {
+    if (tilted) return;
     if (mode === 'map' && press && !press.moved) addCorner(...pointer(ev));  // also on a corner: it may close the area
     endDrag();
   });
   canvas.addEventListener('pointercancel', endDrag);
   canvas.addEventListener('pointerleave', () => { hoverPx = null; });
-  canvas.addEventListener('contextmenu', ev => { if (mode === 'map') { ev.preventDefault(); undoScan(); } });
+  canvas.addEventListener('contextmenu', ev => { if (mode === 'map' && !tilted) { ev.preventDefault(); undoScan(); } });
   // Zoom keeping the point at (x, y) where it is: the wheel zooms at the pointer, the
   // buttons at the middle of the view.
   function zoomTo(z, x, y) {
@@ -1157,10 +1234,10 @@
     pan = [n - a.centre[0] + (y - f.y - f.h / 2) / s, e - a.centre[1] - (x - f.x - f.w / 2) / s];
   }
   const middle = () => { const f = freeRect(); return [f.x + f.w / 2, f.y + f.h / 2]; };
-  canvas.addEventListener('wheel', ev => { ev.preventDefault(); zoomTo(zoom * Math.exp(-ev.deltaY * 0.0015), ...pointer(ev)); }, { passive: false });
-  $('zoomIn').onclick = () => zoomTo(zoom * 1.4, ...middle());
-  $('zoomOut').onclick = () => zoomTo(zoom / 1.4, ...middle());
-  $('zoomFit').onclick = () => { zoom = 1; fitScale = null; pan = [0, 0]; };
+  canvas.addEventListener('wheel', ev => { ev.preventDefault(); if (!tilted) zoomTo(zoom * Math.exp(-ev.deltaY * 0.0015), ...pointer(ev)); }, { passive: false });
+  $('zoomIn').onclick = () => { if (!tilted) zoomTo(zoom * 1.4, ...middle()); };
+  $('zoomOut').onclick = () => { if (!tilted) zoomTo(zoom / 1.4, ...middle()); };
+  $('zoomFit').onclick = () => { zoom = 1; fitScale = null; pan = [0, 0]; if (tilted) setTilt(false); };
 
   // ---- polling ------------------------------------------------------------------------
   async function poll() {
@@ -1213,6 +1290,10 @@
   poll();
   if (!REDUCED) requestAnimationFrame(frame);
 })();
+</script>
+<script type="module">
+  import { Cubes3D } from '/cubes3d.js';
+  window.hiveStart3D(Cubes3D);
 </script>
 </body>
 </html>
