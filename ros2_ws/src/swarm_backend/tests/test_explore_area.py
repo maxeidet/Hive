@@ -154,3 +154,14 @@ def test_a_dead_colour_node_does_not_stop_the_flight():
     assert not p.return_now and p.status.state == EXPLORING
     p.line('[ERROR] [rrt-5]: process has died [pid 8, exit code -6, cmd ...]')
     assert p.return_now
+
+
+def test_keep_previous_copies_the_saved_map_before_a_run(tmp_path):
+    from swarm_backend.explore.area import keep_previous
+    assert keep_previous(tmp_path) == []  # nothing saved yet
+    (tmp_path / 'map.bt').write_bytes(b'map 1')
+    (tmp_path / 'map_colors.npz').write_bytes(b'colours 1')
+    kept = keep_previous(tmp_path)
+    assert sorted(p.name for p in kept) == ['map_colors_prev.npz', 'map_prev.bt']
+    assert (tmp_path / 'map_prev.bt').read_bytes() == b'map 1'
+    assert (tmp_path / 'map.bt').read_bytes() == b'map 1'  # the run extends it, so it stays

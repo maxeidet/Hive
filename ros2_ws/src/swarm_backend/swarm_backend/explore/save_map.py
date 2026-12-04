@@ -40,14 +40,21 @@ class MapSaver(Node):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         saver = os.path.join(get_package_prefix('octomap_server'), 'lib', 'octomap_server',
                              'octomap_saver_node')
-        cmd = [saver, '--ros-args', '-r', f'__ns:=/{self.map_ns}', '-p', f'octomap_path:={self.path}']
+        # Written next to it and then moved over it: the last map stays whole if this fails,
+        # and an old file is never taken for a new one.
+        root, ext = os.path.splitext(self.path)
+        tmp = f'{root}.saving{ext}'
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        cmd = [saver, '--ros-args', '-r', f'__ns:=/{self.map_ns}', '-p', f'octomap_path:={tmp}']
         self.get_logger().info('Exploration completed: saving the map')
         try:
             subprocess.run(cmd, timeout=SAVE_TIMEOUT_S, stdout=subprocess.DEVNULL,
                            stderr=subprocess.STDOUT, check=False)
         except subprocess.TimeoutExpired:
             self.get_logger().error(f'octomap_saver_node did not finish in {SAVE_TIMEOUT_S:.0f} s')
-        if os.path.exists(self.path):
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, self.path)
             self.get_logger().info(
                 f'Map saved: {self.path} ({os.path.getsize(self.path) / 1e3:.0f} kB)')
         else:

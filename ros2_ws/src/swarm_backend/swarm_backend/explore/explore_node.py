@@ -3,9 +3,15 @@
 Waits for commands on /explore/command (std_msgs/String, JSON, see explore/area.py). A start
 command with an area runs launch/daep_exploration.launch.py for the box around it: the drone
 takes off, flies to the area, DAEP explores it, the map is saved as data/map.bt and the
-drone lands. Then the launch is stopped and the node waits for the next area. A stop command
-ends the exploration early; the bridge flies the drone back to where it took off and lands
-it there. One area at a time.
+drone lands. Then the launch is stopped and the node waits for the next area: send another
+one (from the operator UI's Map area tab) and the drone flies again. A stop command ends the
+exploration early; the bridge flies the drone back to where it took off and lands it there.
+One area at a time.
+
+Every run extends the same map: it starts from data/map.bt and data/map_colors.npz and saves
+them back with the new area added, so DAEP only explores what earlier runs left unknown.
+Before each run the two files are copied to map_prev.bt and map_colors_prev.npz. To start a
+new map, move them away (or run with --fresh, which starts every run empty).
 
 What it is doing goes out on /explore/status (latched, so a UI that starts later still gets
 it): the state, the box, DAEP's coverage of it and the saved map. Each run's launch output is
@@ -13,7 +19,7 @@ in /tmp/explore_run_<N>.log.
 
 DAEP is LiU's private code: the daep and daep_msgs forks must be built in the workspace.
 
-    python3 -m swarm_backend.explore.explore_node [--id 0] [--map-range 18]
+    python3 -m swarm_backend.explore.explore_node [--id 0] [--map-range 18] [--fresh]
     ros2 topic pub --once /explore/command std_msgs/msg/String \\
         "{data: '{\\"command\\": \\"start\\", \\"area\\": {\\"circle\\": {\\"centre\\": [-14, 13.5], \\"radius_m\\": 7}}}'}"
 """
@@ -36,7 +42,7 @@ from std_msgs.msg import String
 
 from swarm_backend.explore.area import (
     COMMAND_TOPIC, DONE, EXPLORING, FAILED, FINISHED, LANDING, STARTING, STATUS_TOPIC, STOPPED,
-    STOPPING, Command, Progress, Status, last_coverage, parse_command)
+    STOPPING, Command, Progress, Status, keep_previous, last_coverage, parse_command)
 from swarm_backend.explore.memlog import log_memory
 from swarm_backend.mapping import explore_range, sees_all_around
 from swarm_backend.runner import spinning
@@ -52,9 +58,11 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
 
 
 class ExploreNode:
-    def __init__(self, node: Node, drone_id: int, map_range: float | None, workdir: Path):
+    def __init__(self, node: Node, drone_id: int, map_range: float | None, workdir: Path,
+                 extend: bool = True):
         self.node, self.log = node, node.get_logger()
         self.drone_id, self.map_range, self.workdir = drone_id, map_range, workdir
+        self.extend = extend
         self.progress = Progress()
         self.proc: subprocess.Popen | None = None
         self._lock = threading.Lock()
@@ -103,11 +111,17 @@ class ExploreNode:
             run = status.run + 1
             self.progress = Progress(Status(STARTING, box=command.box, run=run))
         data = self.workdir / 'data'
-        for old in ('coverage.csv', 'map.bt'):  # so the status never shows the last run's
-            (data / old).unlink(missing_ok=True)
+        (data / 'coverage.csv').unlink(missing_ok=True)  # so the status never shows the last run's
+        if self.extend:
+            kept = keep_previous(data)
+            self.log.info('Extending the saved map' + (
+                f'; the last one is kept as {", ".join(k.name for k in kept)}' if kept
+                else ': none yet, starting empty'))
+        else:
+            (data / 'map.bt').unlink(missing_ok=True)
         cmd = ['ros2', 'launch', 'swarm_backend', 'daep_exploration.launch.py',
                *command.box.launch_args(), f'drone_id:={self.drone_id}',
-               *sensor_args]
+               *sensor_args, f'extend:={str(self.extend).lower()}']
         self.log.info(f'Run {run}: {" ".join(cmd[4:])}')
         self.proc = subprocess.Popen(
             cmd, cwd=self.workdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -240,6 +254,9 @@ def main() -> int:
                              'sends areas flown at 23 m (explore/area.py UI_ALT), and with 8 m the '
                              'drone hardly sees below the tree tops, so DAEP stops at ~10 %%. The '
                              'depth camera sees 19.1 m, the 3D lidar 100 m')
+    parser.add_argument('--fresh', action='store_true',
+                        help='start every run with an empty map, overwriting data/map.bt, instead '
+                             'of extending the saved one')
     parser.add_argument('--workdir', type=Path, default=Path.cwd(),
                         help='where data/ (map.bt, coverage.csv) is written (default: here)')
     args = parser.parse_args()
@@ -254,7 +271,8 @@ def main() -> int:
         node.destroy_node()
         rclpy.try_shutdown()
         return 1
-    explore = ExploreNode(node, args.id, args.map_range, args.workdir.resolve())
+    explore = ExploreNode(node, args.id, args.map_range, args.workdir.resolve(),
+                          extend=not args.fresh)
 
     stopping = threading.Event()
 

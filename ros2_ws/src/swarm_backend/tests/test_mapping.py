@@ -287,3 +287,12 @@ def test_only_rays_in_the_box_are_kept():
     wide = (-30, -1, -0.5, 30, 1, 25)  # along x: forward is y after the turn
     assert len(rays_in_box(np.array([[20.0, 0, 0]]), here, level, wide, 24.0)) == 1
     assert len(rays_in_box(np.array([[20.0, 0, 0]]), here, yaw90, wide, 24.0)) == 0
+
+
+def test_octomap_args_start_from_a_saved_map_only_when_given():
+    def params(args):
+        return [v for k, v in zip(args[1::2], args[2::2]) if k == '-p']
+    plain = octomap_args('/c', 'mapping', '/t', '/k')
+    assert not any(v.startswith('octomap_path') for v in params(plain))
+    loaded = octomap_args('/c', 'mapping', '/t', '/k', initial_map='/w/data/map.bt')
+    assert 'octomap_path:=/w/data/map.bt' in params(loaded)

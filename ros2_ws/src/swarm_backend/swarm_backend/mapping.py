@@ -364,9 +364,10 @@ def ros_executable(package: str, executable: str) -> str:
 def octomap_args(cloud_topic: str, ns: str, tf_topic: str, clock_topic: str,
                  resolution: float = DEFAULT_RESOLUTION,
                  max_range: float = DEFAULT_MAX_RANGE,
-                 miss: float = MISS_PROBABILITY) -> list[str]:
+                 miss: float = MISS_PROBABILITY, initial_map: str | None = None) -> list[str]:
     """ROS arguments for octomap_server on `cloud_topic`, in namespace `ns`, with TF and the
-    sim clock read from the private topics."""
+    sim clock read from the private topics. With `initial_map` (a .bt or .ot file) the server
+    starts from that map and adds to it."""
     return [
         '--ros-args',
         '-r', f'__ns:=/{ns.strip("/")}',
@@ -381,6 +382,7 @@ def octomap_args(cloud_topic: str, ns: str, tf_topic: str, clock_topic: str,
         '-p', f'sensor_model.max_range:={max_range}',
         '-p', f'sensor_model.miss:={miss}',
         '-p', 'publish_free_space:=true',
+        *(['-p', f'octomap_path:={initial_map}'] if initial_map else []),
     ]
 
 
@@ -433,6 +435,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--box', type=float, nargs=6,
                         metavar=('X0', 'Y0', 'Z0', 'X1', 'Y1', 'Z1'),
                         help='map only this box (world frame, ENU) and a small edge; lidar 360 only')
+    parser.add_argument('--load', type=Path,
+                        help='start from this saved map (.bt) and add to it; ignored if the file '
+                             'does not exist')
     parser.add_argument('--rviz', type=Path,
                         help='RViz layout template; opens RViz with the map when given')
     args = parser.parse_args(argv)
@@ -470,6 +475,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f'  TF:    {WORLD_FRAME} -> {drone.name} -> {", ".join(frames)} on {tf_topic}')
     print(f'  map:   /{ns}/octomap_full, voxels /{ns}/occupied_cells_vis_array '
           f'({args.resolution} m, range {args.max_range} m)')
+    initial_map = str(args.load.resolve()) if args.load and args.load.is_file() else None
+    if initial_map:
+        print(f'  starts from the saved map {initial_map}')
+    elif args.load:
+        print(f'  no saved map at {args.load}: starts empty')
     print('  Save it: ros2 run octomap_server octomap_saver_node '
           + ' '.join(saver_args(ns, '$PWD/map.bt')))
     print('Ctrl-C to stop.')
@@ -502,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
         procs.append(subprocess.Popen(
             [ros_executable('octomap_server', 'octomap_server_node')]
             + octomap_args(map_cloud, ns, tf_topic, clock_topic,
-                           args.resolution, args.max_range),
+                           args.resolution, args.max_range, initial_map=initial_map),
             stdout=octo_log, stderr=subprocess.STDOUT))
         try:
             if args.rviz:

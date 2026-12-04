@@ -140,6 +140,16 @@ class ColorTable:
         self._mean[at] += (mean - self._mean[at]) / w[:, None]
         self._weight[at] = w
 
+    def seed(self, keys: np.ndarray, rgb: np.ndarray) -> None:
+        """Start from colours saved by an earlier run (keys and rgb of the cubes the camera saw),
+        each counted as a full set of looks, so new looks change them slowly. Replaces what the
+        table held."""
+        ids, first = np.unique(key_ids(np.asarray(keys, np.int64).reshape(-1, 3)),
+                               return_index=True)
+        self._ids = ids
+        self._mean = np.asarray(rgb, float).reshape(-1, 3)[first]
+        self._weight = np.full(len(ids), float(MAX_WEIGHT))
+
     def get(self, keys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """(colours, whether the camera has seen the cube) of each key."""
         ids = key_ids(keys)

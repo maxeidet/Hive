@@ -18,7 +18,9 @@ the drone maps a little more than was drawn.
 import json
 import math
 import re
+import shutil
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 COMMAND_TOPIC = '/explore/command'
 STATUS_TOPIC = '/explore/status'
@@ -223,3 +225,18 @@ def last_coverage(csv_text: str) -> float | None:
             except ValueError:
                 continue
     return None
+
+
+# The files a run extends, and the copies of them that keep the map from before it.
+MAP_FILES = {'map.bt': 'map_prev.bt', 'map_colors.npz': 'map_colors_prev.npz'}
+
+
+def keep_previous(data: Path) -> list[Path]:
+    """Copy the saved map and colours in `data` to their *_prev names, so a run that goes
+    wrong can be undone. The copies that were made."""
+    kept = []
+    for name, prev in MAP_FILES.items():
+        if (data / name).is_file():
+            shutil.copy2(data / name, data / prev)
+            kept.append(data / prev)
+    return kept

@@ -85,3 +85,49 @@ def test_a_reset_world_is_forgotten():
 def test_leaf_sizes_from_centres():
     c = np.array([[.125, .125, -.375], [.25, .25, .75], [.5, 1.5, -.5]])
     assert leaf_sizes(c, .25).tolist() == [.25, .5, 1.0]
+
+
+# --- extending the map: colours saved by one run and loaded by the next ----------------------
+
+class _Log:
+    def info(self, *_):
+        pass
+
+
+def _saved_run(tmp_path, resolution=0.25):
+    from swarm_backend.explore.cube_colors import ColorTable, CubeSet
+    from swarm_backend.explore.map_colors import save
+    table, cubes = ColorTable(resolution), CubeSet(resolution)
+    table.add(np.array([[0.1, 0.1, 0.1]]), np.array([[200, 10, 20]]))  # seen by the camera
+    cubes.update(np.array([[0, 0, 0], [8, 0, 0]], np.int16), table)  # the second one is not
+    path = tmp_path / 'map_colors.npz'
+    save(path, cubes, resolution, _Log())
+    return path
+
+
+def test_load_brings_back_the_saved_cubes_and_colours(tmp_path):
+    from swarm_backend.explore.cube_colors import ColorTable, CubeSet, decode
+    from swarm_backend.explore.map_colors import load
+    path = _saved_run(tmp_path)
+    assert not list(tmp_path.glob('*.tmp*'))  # written next to it, then moved over it
+    table, cubes = ColorTable(0.25), CubeSet(0.25)
+    delta = decode(load(path, table, cubes, 0.25))
+    assert delta.reset and len(delta.changed) == 2
+    rgb, seen = table.get(np.array([[0, 0, 0], [8, 0, 0]]))
+    assert seen.tolist() == [True, False]
+    assert rgb[0].tolist() == [200, 10, 20]
+    # A new look moves a loaded colour only a little: it counts as many earlier looks.
+    table.add(np.array([[0.1, 0.1, 0.1]]), np.array([[0, 0, 0]]))
+    assert table.get(np.array([[0, 0, 0]]))[0][0, 0] > 190
+
+
+def test_load_starts_empty_without_a_fitting_file(tmp_path):
+    from swarm_backend.explore.cube_colors import ColorTable, CubeSet
+    from swarm_backend.explore.map_colors import load
+    table, cubes = ColorTable(0.25), CubeSet(0.25)
+    assert load(tmp_path / 'none.npz', table, cubes, 0.25) is None
+    path = _saved_run(tmp_path, resolution=0.5)
+    assert load(path, table, cubes, 0.25) is None  # other cube size
+    (tmp_path / 'bad.npz').write_bytes(b'not a file numpy wrote')
+    assert load(tmp_path / 'bad.npz', table, cubes, 0.25) is None
+    assert not len(cubes.arrays()['keys'])

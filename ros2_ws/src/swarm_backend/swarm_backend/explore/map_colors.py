@@ -9,7 +9,9 @@ the map.
   -> /mapping/cubes        new, changed and removed cubes, at most once a second
   -> /mapping/cubes_full   all cubes, every 10 s, latched
 Both are std_msgs/UInt8MultiArray in the format of cube_colors.encode. At the end of the run the
-cubes are saved as map_colors.npz.
+cubes are saved as map_colors.npz. With --load it starts from the colours an earlier run saved
+(the launch passes the same file when it extends the map), so the page shows the old map at
+once and the new run adds to it.
 
     python3 -m swarm_backend.explore.map_colors --id 0 --ns mapping
 """
@@ -223,6 +225,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--ns', default='mapping', help='namespace of octomap_server')
     parser.add_argument('--resolution', type=float, default=RESOLUTION, help='cube size, metres')
     parser.add_argument('--out', type=Path, default=Path('data/map_colors.npz'))
+    parser.add_argument('--load', type=Path,
+                        help='start from the colours saved in this file (e.g. the same as --out); '
+                             'ignored if it does not exist')
     args = parser.parse_args(argv)
 
     import rclpy
@@ -248,7 +253,12 @@ def main(argv: list[str] | None = None) -> int:
         return UInt8MultiArray(data=array('B', data))
 
     matcher, table, cubes = Matcher(None), ColorTable(args.resolution), CubeSet(args.resolution)
-    full_pub.publish(message(cubes.full()))  # empty: the page drops the last run's cubes
+    first = load(args.load, table, cubes, args.resolution) if args.load else None
+    if first is not None:
+        pub.publish(message(first))
+        node.get_logger().info(f'Started from {len(cubes.arrays()["keys"])} cubes in {args.load}')
+    # With nothing loaded this is empty: the page drops the last run's cubes.
+    full_pub.publish(message(cubes.full()))
     used = skipped = 0
     feed = None
     keys = None
@@ -300,9 +310,31 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def load(path: Path, table: ColorTable, cubes: CubeSet, resolution: float) -> bytes | None:
+    """Fill table and cubes from a file save() wrote. The message that shows those cubes, or
+    None if there is no such file or it does not fit."""
+    if not path.is_file():
+        print(f'No saved map colours at {path}: starting empty', flush=True)
+        return None
+    try:
+        with np.load(path) as saved:
+            if not math.isclose(float(saved['resolution']), resolution):
+                print(f'{path} has cubes of {float(saved["resolution"]):g} m, not {resolution:g} m: '
+                      'starting empty', flush=True)
+                return None
+            keys, rgb, seen = saved['keys'], saved['rgb'], saved['seen'].astype(bool)
+    except (OSError, KeyError, ValueError) as e:
+        print(f'Could not read {path} ({e}): starting empty', flush=True)
+        return None
+    table.seed(keys[seen], rgb[seen])
+    return cubes.update(keys, table) if len(keys) else None
+
+
 def save(path: Path, cubes: CubeSet, resolution: float, node) -> None:
     try:
-        np.savez_compressed(path, resolution=resolution, **cubes.arrays())
+        tmp = path.with_name(path.name + '.tmp.npz')  # a crash while writing keeps the old file
+        np.savez_compressed(tmp, resolution=resolution, **cubes.arrays())
+        tmp.replace(path)
         print(f'Map colours saved as {path}', flush=True)
     except OSError as e:
         print(f'Could not save the map colours: {e}', flush=True)

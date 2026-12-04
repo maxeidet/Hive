@@ -139,3 +139,13 @@ def test_large_map_is_fast_enough():
     start = time.monotonic()
     s.update(keys, t)
     assert time.monotonic() - start < 2.0
+
+
+def test_seed_replaces_the_table_with_saved_colours():
+    table = ColorTable(0.25)
+    table.add(np.array([[5.1, 5.1, 5.1]]), np.array([[1, 2, 3]]))
+    table.seed(np.array([[0, 0, 0], [1, 0, 0], [0, 0, 0]], np.int16),
+               np.array([[10, 20, 30], [40, 50, 60], [99, 99, 99]], np.uint8))
+    rgb, seen = table.get(np.array([[0, 0, 0], [1, 0, 0], [20, 20, 20]]))
+    assert seen.tolist() == [True, True, False]  # the earlier cube is gone
+    assert rgb[:2].tolist() == [[10, 20, 30], [40, 50, 60]]  # a duplicate key keeps its first

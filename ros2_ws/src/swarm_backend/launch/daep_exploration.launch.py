@@ -20,9 +20,14 @@ centre at `alt` metres; keep that above the obstacles on the way. The drone's si
 camera, and when the exploration stops, are in px4_exploration.yaml in the DAEP fork.
 
 Run it from ros2_ws: rpl_exploration writes its logs (coverage.csv, ...) and save_map the
-map to ./data, overwriting the last run.
+map to ./data. With extend:=false (the default) the map starts empty and overwrites the last
+run's. With extend:=true (what explorenode uses) the map starts from data/map.bt and the colours
+from data/map_colors.npz, and both are saved back with the new area added: DAEP then sees what
+earlier runs mapped and only explores what is still unknown.
 """
 import math
+
+from pathlib import Path
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
@@ -50,6 +55,8 @@ def box_around(center: str, radius: str, z_min: float, z_max: float) -> dict:
 # So the limits in m3 are about those of the depth camera (5 % and 20 % of its 2400 m3).
 ALL_AROUND_HFOV, ALL_AROUND_VFOV = 360.0, 90.0  # DAEP's vertical view is symmetric around level
 STOP_GAIN_M3, FRONTIER_GAIN_M3 = 60.0, 150.0
+# Relative to the working directory (ros2_ws), like rpl_exploration's logs.
+MAP_FILE, COLORS_FILE = 'data/map.bt', 'data/map_colors.npz'
 
 
 def all_around_overrides(view_range: float) -> dict:
@@ -89,6 +96,8 @@ def nodes(context):
         bridge_args += ['--start', *center.split(',')]
 
     map_box = [f'{v:g}' for v in (*box['boundary/min'], *box['boundary/max'])] if box else []
+    extend = arg('extend') == 'true'
+    map_file, colors_file = Path(MAP_FILE).resolve(), Path(COLORS_FILE).resolve()
 
     def daep_node(executable, extra_params=(), remappings=(), max_gb=None):
         # The overrides come last, so they replace the yaml file's box and gain range.
@@ -105,12 +114,14 @@ def nodes(context):
         ExecuteProcess(
             cmd=['python3', '-m', 'swarm_backend.mapping', '--id', drone_id, '--ns', map_ns,
                  '--max-range', arg('map_range'), '--resolution', arg('map_resolution'),
-                 *(['--box', *map_box] if map_box else [])],
+                 *(['--box', *map_box] if map_box else []),
+                 *(['--load', str(map_file)] if extend else [])],
             output='screen', condition=IfCondition(arg('mapping'))),
         # The cubes' colours, from the gimbal camera, for the operator UI.
         ExecuteProcess(
             cmd=['prlimit', '--as=4000000000', 'python3', '-m', 'swarm_backend.explore.map_colors',
-                 '--id', drone_id, '--ns', map_ns, '--resolution', arg('map_resolution')],
+                 '--id', drone_id, '--ns', map_ns, '--resolution', arg('map_resolution'),
+                 '--out', str(colors_file), *(['--load', str(colors_file)] if extend else [])],
             name='map_colors', additional_env={'OPENBLAS_NUM_THREADS': '2'},
             output='screen', condition=IfCondition(arg('all_around'))),
         daep_node('pig.py', extra_params=[[config, '/pig_config.yaml']]),
@@ -126,7 +137,7 @@ def nodes(context):
              emulate_tty=True, arguments=bridge_args,
              sigterm_timeout='900', sigkill_timeout='30'),
         Node(package='swarm_backend', executable='save_map', namespace=ns, output='screen',
-             emulate_tty=True, parameters=[{'map_ns': map_ns, 'path': 'data/map.bt'}]),
+             emulate_tty=True, parameters=[{'map_ns': map_ns, 'path': MAP_FILE}]),
     ]
 
 
@@ -159,6 +170,10 @@ def generate_launch_description():
                               description='how far from the sensor points go into the map, metres '
                                           '(the depth camera sees 19.1 m); DAEP counts what it '
                                           'would see out to the same range'),
+        DeclareLaunchArgument('extend', default_value='false',
+                              description='true: start from the saved map (data/map.bt) and '
+                                          'colours (data/map_colors.npz) and save them back with '
+                                          'this area added; false: start empty'),
         DeclareLaunchArgument('map_resolution', default_value=str(DEFAULT_RESOLUTION),
                               description='voxel size of the map and of DAEP, metres; with '
                                           'mapping:=false it must be what `map` runs with'),
