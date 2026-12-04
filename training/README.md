@@ -23,6 +23,17 @@ Three bare-camera runs of 30 images are a small test set: about 5 minutes and 60
 
 `data/` is not in git. On Stellar, the easiest is to generate the data on the Stellar computer itself (the simulation runs there too). Otherwise zip it (`cd data && zip -r gen.zip gen`) and move it over.
 
+### With shadows (drone shadows are not drones)
+
+The detector must not fire on the shadows drones cast on the ground. `gen_data.py` (not `gen_live.py`) makes images with shadows on and shadow negatives: `drone_shadow` (labelled drones with their shadows in view), `shadow_only` (the shadow in view, the drone out of frame: empty label file), `empty` and `other` (drones and birds as before), plus ground patches of random colours and a sun that varies in azimuth and elevation. The world needs shadows: `python3 worlds/generate_hive_base.py` writes them (default; `HIVE_SHADOWS=0` gives the old shadow-free world). The whole set (8 train, 2 val, 2 test runs, resumable) on scratch:
+
+```bash
+docker/start-stellar.sh --headless --no-drone -w hive_base     # in tmux; mounts /scratch/$USER
+tmux new -d -s gen 'training/gen_shadow_set.sh > /scratch/$USER/hive_shadow/gen.log 2>&1'   # -> /scratch/$USER/hive_shadow/gen/data.yaml
+```
+
+Gazebo's shadow map shows a drone's shadow only within about 45 m of the camera, so the shadow images use low cameras (`--shadow-range`). `--no-shadows` keeps the old generator behaviour.
+
 ### Cut-outs for YOLO as a second stage
 
 To train YOLO only on cut-outs around the baseline's candidates (how it runs on the drone in the plan's approach A), make them from the same runs, then train on them at their own size:

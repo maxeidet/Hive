@@ -197,8 +197,15 @@ if [ "$USE_GPU" = "1" ]; then
   GPU_ARGS=(--device nvidia.com/gpu=all)
 fi
 
+# Large generated data (gendata --out /scratch/$USER/...) lives on /scratch, not in the repo:
+# mount the user's own folder at the same path, if it exists.
+SCRATCH_ARGS=()
+if [ -d "/scratch/${USER}" ]; then
+  SCRATCH_ARGS=(-v "/scratch/${USER}:/scratch/${USER}")
+fi
+
 if ! docker run -d --rm --name px4-gazebo-vnc \
-    "${PORT_ARGS[@]}" "${GUI_ARGS[@]}" "${GPU_ARGS[@]}" \
+    "${PORT_ARGS[@]}" "${GUI_ARGS[@]}" "${GPU_ARGS[@]}" "${SCRATCH_ARGS[@]}" \
     -e VNC_PASSWORD \
     -v "${REPO_ROOT}":/workspace \
     hive-px4-vnc MicroXRCEAgent udp4 -p 8888 >/dev/null; then
