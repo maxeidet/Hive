@@ -29,8 +29,9 @@ def test_six_defenders_on_a_half_circle_facing_north(config):
 
 def test_sectors_cover_the_half_circle_thirty_degrees_each(config):
     split = sectors(range(6), config.surveillance.arc_deg, 6)
-    assert [split[k] for k in range(6)] == pytest.approx(
-        [(-90 + 30 * k, -60 + 30 * k) for k in range(6)])
+    # Flat lists: pytest.approx() does not take nested (lo, hi) pairs since pytest 8.
+    assert [v for k in range(6) for v in split[k]] == pytest.approx(
+        [v for k in range(6) for v in (-90 + 30 * k, -60 + 30 * k)])
     for k, angle in enumerate(slot_angles(6, 180.0)):
         lo, hi = split[k]
         assert lo < angle < hi  # each defender's own direction is inside its sector

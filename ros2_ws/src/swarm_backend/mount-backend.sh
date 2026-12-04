@@ -81,6 +81,32 @@
 #   ./mount-backend.sh view [ID]       show drone ID in RViz with its cameras and lidars, default 1.
 #                                      Any drone type; one without sensors shows where it is.
 #                                      (`lidar [ID]` and `camera [ID]` do the same)
+#   ./mount-backend.sh map [ID] [args]  build a 3D map (OctoMap) from drone ID's depth camera or
+#                                      lidar (default 0) and show it in RViz: /mapping/octomap_full.
+#                                      Args: --ns NS --resolution M --max-range M (mapping.py --help)
+#   ./mount-backend.sh maptest [args]  3D mapping flight test: drone 0 (depth or lidar model) maps,
+#                                      flies 6 m north and checks that the map grew
+#                                      (tests/mapping_test.py --help, e.g. --distance 10 --bearing 90)
+#   ./mount-backend.sh explore [X,Y RADIUS] [ARG:=VALUE ...]  3D mapping with the DAEP planner:
+#                                      drone 0 (depth or lidar model) flies to X,Y (Gazebo, ENU),
+#                                      explores the box X,Y +- RADIUS, saves ros2_ws/data/map.bt
+#                                      and lands when done. Without X,Y: the box in DAEP's
+#                                      px4_exploration.yaml around the start point. Needs the
+#                                      DAEP packages in ros2_ws/src, built with build-daep
+#                                      (launch/daep_exploration.launch.py, e.g. explore 13.5,-14 7 alt:=4 z_max:=5)
+#   ./mount-backend.sh explorenode [args]  waits for areas to map on /explore/command (e.g. from
+#                                      the operator UI's Map area tab) and explores each with DAEP
+#                                      like `explore`; status on /explore/status
+#                                      (swarm_backend/explore/explore_node.py --help)
+#   ./mount-backend.sh build-daep       build DAEP (daep, daep_msgs), optimised. Again after every
+#                                      change to its C++ code or messages. Not while it flies.
+#                                      DAEP_BUILD_TYPE=Debug ./mount-backend.sh build-daep to debug
+#   ./mount-backend.sh mapview [ID]    show the running 3D map (explore, explorenode, map) of drone
+#                                      ID (default 0) as blocks in RViz. Starts no mapping itself
+#   ./mount-backend.sh scanmap [args]  draw the scanned 3D map from above as the operator UI's
+#                                      background map (ui/static/map.png + map.json). Default
+#                                      data/map.bt; --watch 10 redraws the running map every 10 s
+#                                      while `map` or `explore` flies (octomap_snapshot.py --help)
 #   ./mount-backend.sh snap [ID] [args] save drone ID's camera images as PNGs in data/Manualimages/ of
 #                                      the repo, default drone 2, one per second until Ctrl-C
 #                                      (e.g. snap 2 --count 10 --label sky_30m; --help for more).
@@ -111,7 +137,8 @@
 #                                      (the scenarios restart Gazebo this way between runs).
 #
 # spawn TYPE: plain, lidar (360° 3D, our model), lidar2d, lidar_front, lidar_down (1-beam
-#   rangefinders), camera, camera_down, depth (RGB + depth), flow, gimbal, gimbal_labels
+#   rangefinders), camera, camera_down, depth (RGB + depth), depth_down
+#   (depth cameras forward and down, our model), lidar_360 (for mapping, our model), flow, gimbal, gimbal_labels
 #   (gimbal + bounding-box cameras for training labels, our model), or any PX4_SIM_MODEL
 #   such as gz_x500_depth. It takes the lowest instance id that is not running and that id's
 #   swarm.yaml spawn_pose (so the shell can fly it), else a free spot at (4*id, -5, 0).
@@ -226,6 +253,8 @@ model_for() {
     camera)      echo gz_x500_mono_cam ;;
     camera_down) echo gz_x500_mono_cam_down ;;
     depth)       echo gz_x500_depth ;;
+    lidar_360)   echo gz_x500_lidar_360 ;;
+    depth_down)  echo gz_x500_depth_down ;;
     flow)        echo gz_x500_flow ;;
     gimbal)      echo gz_x500_gimbal ;;
     gimbal_labels) echo gz_x500_gimbal_labels ;;
@@ -282,6 +311,52 @@ for d in drones[1:]:
 view() {
   # Bridge the drone's Gazebo camera/lidar topics and poses to ROS 2 and open RViz (sensor_view.py).
   run "python3 -m swarm_backend.sim.sensor_view --id ${1:-1} --rviz $PKG/config/sensors.rviz"
+}
+
+mapping() {
+  # Build a 3D map (OctoMap) from the drone's depth camera or lidar (mapping.py).
+  local id="${1:-0}"
+  [ $# -gt 0 ] && shift
+  run "python3 -m swarm_backend.mapping --id $id --rviz $PKG/config/sensors.rviz $*"
+}
+
+build_daep() {
+  # --symlink-install: pig.py imports gp.py, which the CMakeLists does not install, so it is
+  # only found through the symlink to src/. The build type: without one CMake does not
+  # optimise at all. One package and 6 compilers at a time, to leave the computer usable.
+  # Not $SETUP: that would source the workspace this is building.
+  docker exec -it "$CONTAINER" bash -c "
+  if pgrep -x 'aeplanner_node|rpl_exploration|rrt' >/dev/null; then
+    echo 'DAEP is running: stop the exploration before building.'; exit 1
+  fi
+  source /opt/ros/jazzy/setup.bash
+  source /opt/px4_ros2/install/local_setup.bash
+  cd /workspace/ros2_ws || exit 1
+  export MAKEFLAGS=-j6
+  colcon build --symlink-install --executor sequential --packages-up-to daep \
+    --cmake-args -DCMAKE_BUILD_TYPE=${DAEP_BUILD_TYPE:-RelWithDebInfo} \
+    && echo 'DAEP is built. Restart explorenode if it runs.'"
+}
+
+mapview() {
+  local id="${1:-0}" ns="${2:-mapping}"
+  if ! [[ "$id" =~ ^[0-9]+$ && "$ns" =~ ^[A-Za-z0-9_]+$ ]]; then
+    echo "Usage: mapview [ID] [MAP_NS]"; exit 1
+  fi
+  run "sed 's/__MAP_NS__/$ns/' $PKG/config/daep_map.rviz > /tmp/daep_map_$id.rviz
+  echo 'Blocks appear once the mapping has started. Close RViz or press Ctrl-C to stop.'
+  rviz2 -d /tmp/daep_map_$id.rviz --ros-args -p use_sim_time:=true -r /tf:=/mapping_$id/tf -r /tf_static:=/mapping_$id/tf_static -r /clock:=/mapping_$id/clock"
+}
+
+explore() {
+  # DAEP exploration (launch/daep_exploration.launch.py), from ros2_ws so data/ lands there.
+  local args=""
+  if [[ "${1:-}" =~ ^-?[0-9.]+,-?[0-9.]+$ ]]; then
+    args="center:=$1 radius:=${2:-6}"
+    shift; [ $# -gt 0 ] && shift
+  fi
+  run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
+  ros2 launch swarm_backend daep_exploration.launch.py $args $*"
 }
 
 restart() {
@@ -374,6 +449,7 @@ restart() {
   copy_models
   # Same as the start scripts, but detached: the PX4 shell is not on a terminal.
   docker exec -dit "$CONTAINER" bash -c "
+    ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_$model >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${model#gz_}/airframe 2>/dev/null || echo 4001)
     export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0 > /tmp/px4_0.log 2>&1"
 
@@ -459,6 +535,14 @@ case "$cmd" in
   ui)     run "python3 -m swarm_backend.nodes.operator_ui --config $CONFIG $*" ;;
   mapsnap) run "python3 -m swarm_backend.sim.map_snapshot $*" ;;
   view|lidar|camera) view "$1" ;;
+  map) mapping "$@" ;;
+  maptest) run "python3 $PKG/tests/mapping_test.py --config $CONFIG $*" ;;
+  scanmap) run "python3 -m swarm_backend.octomap_snapshot $*" ;;
+  build-daep) build_daep ;;
+  mapview) mapview "$@" ;;
+  explore) explore "$@" ;;
+  explorenode) run "ros2 pkg prefix daep >/dev/null 2>&1 || { echo 'DAEP is not built. Run: ./mount-backend.sh build-daep (or Build DAEP in the dev GUI)'; exit 1; }
+  python3 -m swarm_backend.explore.explore_node $*" ;;
   predict) run "python3 -m swarm_backend.detect.predict $*" ;;
   snap)
     id=2
