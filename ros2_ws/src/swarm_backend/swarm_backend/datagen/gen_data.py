@@ -52,7 +52,9 @@ import csv
 import json
 import math
 import random
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -637,6 +639,9 @@ def main(argv: list[str] | None = None) -> int:
                         help='far clip plane of the camera in metres; Gazebo spreads its shadow '
                              'map over the view range, so a shorter range gives sharper '
                              'shadows (default %(default)s)')
+    parser.add_argument('--stall', type=float, default=240.0,
+                        help='give up (exit code 3) when no image was finished for this many '
+                             'seconds; 0 = never (default %(default)s)')
     parser.add_argument('--resume', action='store_true',
                         help='go on with an unfinished run, skip a finished one (DONE file)')
     parser.add_argument('--min-px', type=float, default=2.0,
@@ -713,7 +718,8 @@ def generate(args) -> int:
         return 0
 
     gazebo = Gazebo()
-    camera_name = unique_name('gen_camera')
+    camera_name = 'gen_camera_main'  # fixed, so a run that was killed does not leave a camera behind
+    gazebo.remove(camera_name)
     self_name = 'gen_own_body'  # unlabelled: never boxed, only seen
     pool = TargetPool(gazebo, rng, max(args.variants, args.drones), args.kinds, args.recolour,
                       args.birds, args.bird_kinds)
@@ -740,6 +746,20 @@ def generate(args) -> int:
 
     writer = RunWriter(out, args.count, args.min_px)
     finished = False
+    progress = [time.monotonic()]
+
+    def watchdog():
+        # Gazebo (software rendering) sometimes stalls and the gz-transport calls then hang for
+        # good: leave with an error, the caller (training/gen_shadow_set.sh) starts the run
+        # again with --resume
+        while True:
+            time.sleep(10.0)
+            if time.monotonic() - progress[0] > args.stall:
+                print(f'No progress for {args.stall:.0f} s, giving up (resume with --resume).',
+                      flush=True)
+                os._exit(3)
+    if args.stall > 0:
+        threading.Thread(target=watchdog, daemon=True).start()
     try:
         for i in range(start, args.count):
             name = f'{args.run}_{i:05d}'
@@ -801,6 +821,7 @@ def generate(args) -> int:
                 'own_body': body and {k: round(math.degrees(v), 1) for k, v in body.items()},
                 'placed': [{'model': p['model'], 'variant': p['variant'],
                             'drawn_px': round(p['size'], 1)} for p in placed]})
+            progress[0] = time.monotonic()
         finished = True
     except KeyboardInterrupt:
         print('Stopped.')
