@@ -191,6 +191,9 @@ copy_models() {
   docker exec "$CONTAINER" /workspace/docker/drone-models.sh
 }
 
+# PX4_PARAM_UXRCE_DDS_SYNCT=0: PX4 stamps its ROS messages with its own (simulation) clock.
+# Synced to the wall clock, they jump by ~20 s whenever Gazebo runs slower than real time
+# (PX4's time sync drops slow round trips, then resets): see docs in px4/px4_drone.py.
 start_drone() {
   local id="$1" x="$2" y="$3" z="$4" model="$5"
   echo "Starting drone $id ($model) at Gazebo ($x, $y, $z), log: /tmp/px4_$id.log in the container"
@@ -198,9 +201,45 @@ start_drone() {
   # Models without their own PX4 airframe (our custom ones) fly with the airframe number in
   # worlds/models/<model>/airframe if there is one, else the plain x500 airframe.
   docker exec -dit "$CONTAINER" bash -c "
-    export PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE='$x,$y,$z,0,0,0'
+    export PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE='$x,$y,$z,0,0,0' PX4_PARAM_UXRCE_DDS_SYNCT=0
     ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_$model >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${model#gz_}/airframe 2>/dev/null || echo 4001)
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i $id > /tmp/px4_$id.log 2>&1"
+}
+
+# A PX4 starting next to others can fail to set up its link to ROS: the one MicroXRCE agent
+# (it outlives every PX4) answers late while it still clears the sessions of the PX4s that
+# were stopped, PX4 logs "create entities failed ... pubs init failed" and then exits instead
+# of retrying. So spawn starts them one at a time, each until its link is up (the first data
+# writer it creates), and starts one again when it fails (as Px4Process.start_linked in
+# swarm_backend/scenarios/gazebo_surveillance.py).
+DDS_SETUP_TIMEOUT_S=60
+DDS_SETUP_ATTEMPTS=3
+
+# Prints up, failed or exited once drone $1's PX4 knows, or timeout after $2 s.
+dds_setup_state() {
+  docker exec "$CONTAINER" bash -c "
+    for i in \$(seq 1 $(( $2 * 4 ))); do
+      if grep -qE 'init failed|create entities failed' /tmp/px4_$1.log 2>/dev/null; then echo failed; exit; fi
+      if grep -q 'data writer' /tmp/px4_$1.log 2>/dev/null; then echo up; exit; fi
+      pgrep -f 'px4(-gazebo)? -i $1( |\$)' >/dev/null || { echo exited; exit; }
+      sleep 0.25
+    done
+    echo timeout"
+}
+
+start_drone_linked() {
+  local id="$1" attempt state
+  for attempt in $(seq 1 "$DDS_SETUP_ATTEMPTS"); do
+    start_drone "$@"
+    sleep 1  # docker exec -d returns before PX4 is running
+    state=$(dds_setup_state "$id" "$DDS_SETUP_TIMEOUT_S")
+    [ "$state" = up ] && return 0
+    echo "Drone $id: PX4's link to ROS was not set up ($state), attempt $attempt/$DDS_SETUP_ATTEMPTS"
+    docker exec "$CONTAINER" bash -c "pkill -f 'px4(-gazebo)? -i $id( |\$)'; sleep 2; pkill -9 -f 'px4(-gazebo)? -i $id( |\$)'" || true
+    sleep 1
+  done
+  echo "Drone $id: giving up, see /tmp/px4_$id.log in the container"
+  return 1
 }
 
 model_for() {
@@ -264,7 +303,7 @@ for d in drones[1:]:
       echo "Drone $id is already running."
       continue
     fi
-    start_drone "$id" "$x" "$y" "$z" "$model"
+    start_drone_linked "$id" "$x" "$y" "$z" "$model" || true  # the wait for the drones says which
   done <<< "$drones"
   echo "Give them ~15 s to appear in Gazebo and connect; status() in the shell shows when they are ready."
 }
@@ -411,7 +450,7 @@ restart() {
   # Same as the start scripts, but detached: the PX4 shell is not on a terminal.
   docker exec -dit "$CONTAINER" bash -c "
     ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_$model >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${model#gz_}/airframe 2>/dev/null || echo 4001)
-    export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0
+    export $headless PX4_GZ_WORLD_TIMEOUT=$timeout PX4_GZ_WORLD=$world PX4_SIM_MODEL=$model PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0
     /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0 > /tmp/px4_0.log 2>&1"
 
   echo "Waiting for the Gazebo world..."

@@ -79,6 +79,22 @@ def test_main_puts_friendlies_and_the_hostile_in_their_groups(tmp_path):
     assert '<name>x500_hostile</name>' in (m / 'x500_hostile' / 'model.config').read_text()
 
 
+def test_the_hostile_has_no_camera_and_a_camera_on_it_is_refused(tmp_path):
+    m = models(tmp_path)
+    dc.main([str(m)])
+    assert dc.cameras_in(m, dc.HOSTILE) == []
+    assert dc.cameras_in(m, dc.X500_GIMBAL_CAM20) == ['gimbal_cam20/camera']  # followed includes
+    (m / 'x500').mkdir(exist_ok=True)
+    (m / 'x500' / 'model.sdf').write_text(X500_GIMBAL.replace('x500_gimbal', 'x500')
+                                          .replace('model://x500<', 'model://x500_base<'))
+    try:
+        dc.main([str(m)])
+    except SystemExit as e:
+        assert 'x500_hostile has cameras' in str(e)
+    else:
+        raise AssertionError('a hostile with a camera was accepted')
+
+
 def test_running_twice_gives_the_same(tmp_path):
     m = models(tmp_path)
     dc.main([str(m)])

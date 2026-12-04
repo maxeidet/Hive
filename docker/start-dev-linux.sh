@@ -50,6 +50,7 @@ if [[ "${1:-}" == "--px4-terminal" ]]; then
         export PX4_SIM_MODEL='${MODEL}'
         export PX4_GZ_WORLD_TIMEOUT='${WORLD_TIMEOUT}'
         export PX4_GZ_MODEL_POSE=0,5,0,0,0,0
+        export PX4_PARAM_UXRCE_DDS_SYNCT=0  # PX4 stamps with its own clock (see mount-backend.sh)
         if [ -n '${HEADLESS}' ]; then export HEADLESS=1; fi
 
         echo

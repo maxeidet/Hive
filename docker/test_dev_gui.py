@@ -557,7 +557,7 @@ def test_scaled_batch_command(tmp_path):
     argv, title, yolo = dev_gui.scaled_argv(
         {'mode': 'batch', 'setup': 'baseline', 'hostiles': '4'}, models_dir=tmp_path)
     assert argv[0].endswith('scenarios/compare_paths.sh')
-    assert argv[1:] == ['3', '--setup', 'baseline', '--hostiles', '4']
+    assert argv[1:] == ['3', '--setup', 'baseline', '--hostiles', '4', '--restart-each-run']
     assert not yolo and '36' in title and '4 hostiles' in title
     argv, title, _ = dev_gui.scaled_argv(
         {'mode': 'batch', 'setup': 'baseline', 'hostiles': 2, 'stagger': '5', 'sim': True},

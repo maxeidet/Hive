@@ -453,12 +453,33 @@
   const css = name => tokens[name] || (tokens[name] = getComputedStyle(document.documentElement).getPropertyValue(name).trim());
   const wrap = a => ((a + 180) % 360 + 360) % 360 - 180;
   const rad = d => d * Math.PI / 180;
-  // The target drone is unknown (grey) until a defender spots it: one sees it now, or is
-  // attacking it (intercept, target lost, hit). Then it is the hostile (red).
-  let spotted = false;
-  const isSpotted = ds => ds.some(d => !d.hostile && !stale(d) && (d.detection || ENGAGED.includes(d.status)));
-  const trackColor = d => d.hostile ? css(spotted ? '--hostile' : '--unknown') : css('--friend');
-  const callsign = d => (d.hostile ? (spotted ? 'Hostile ' : 'Unknown ') : 'Drone ') + d.id;
+  // A target drone is unknown (grey) until a defender spots it: one sees it now, or is
+  // attacking it (intercept, target lost, hit). Then it is a hostile (red). With several
+  // targets (a wave), each detection and attack target spots the target nearest to it; an
+  // attack with no target position spots the target only when there is just one.
+  let spottedIds = new Set();
+  const spottedTargets = ds => {
+    const targets = ds.filter(d => d.hostile && d.north != null), seen = new Set(), points = [];
+    let blind = false;  // a defender attacking with no target position
+    for (const d of ds) {
+      if (d.hostile || stale(d)) continue;
+      if (d.detection) points.push(d.detection);
+      if (ENGAGED.includes(d.status)) { if (d.attack && d.attack.target) points.push(d.attack.target); else blind = true; }
+    }
+    for (const p of points) {
+      let best = null, bestDist = Infinity;
+      for (const t of targets) {
+        const dist = Math.hypot(p.north - t.north, p.east - t.east);
+        if (dist < bestDist) { best = t; bestDist = dist; }
+      }
+      if (best) seen.add(best.id);
+    }
+    if (blind && targets.length === 1) seen.add(targets[0].id);
+    return seen;
+  };
+  const isSpotted = d => d.hostile && spottedIds.has(d.id);
+  const trackColor = d => d.hostile ? css(isSpotted(d) ? '--hostile' : '--unknown') : css('--friend');
+  const callsign = d => (d.hostile ? (isSpotted(d) ? 'Hostile ' : 'Unknown ') : 'Drone ') + d.id;
   const MARK = `<svg class="quad mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 7L41 24 24 41 7 24z" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="1.6"/>
     <circle class="dot" cx="24" cy="24" r="3" fill="currentColor"/><text class="q" x="24" y="29.5" text-anchor="middle" font-size="16" font-weight="600" fill="currentColor" font-family="system-ui, sans-serif">?</text></svg>`;
   const area = () => draft || (server && server.search_area);
@@ -624,7 +645,7 @@
         ctx.globalAlpha = dim;
       }
       if (d.attack) drawAttack(d, x, y, c, now);
-      if (!REDUCED && !stale(d) && spotted && d.hostile) {  // pulse ring on the hostile once spotted
+      if (!REDUCED && !stale(d) && isSpotted(d)) {  // pulse ring on the hostile once spotted
         const ph = (now * (d.hostile ? 1.1 : 0.6) + d.id * 0.3) % 1;
         ctx.beginPath(); ctx.arc(x, y, (d.hostile ? 16 : 17) + ph * (d.hostile ? 26 : 16), 0, 2 * Math.PI);
         ctx.strokeStyle = c; ctx.lineWidth = 1.2; ctx.globalAlpha = (1 - ph) * (d.hostile ? 0.7 : 0.35); ctx.stroke(); ctx.globalAlpha = dim;
@@ -731,7 +752,7 @@
   function drawSymbol(d, x, y, c, now) {
     ctx.save(); ctx.translate(x, y);
     if (d.hostile) {
-      const r = 12;
+      const r = 12, spotted = isSpotted(d);
       ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = 1.6;
       if (spotted) { ctx.shadowColor = c; ctx.shadowBlur = 10; } else ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(0, -r); ctx.lineTo(r, 0); ctx.lineTo(0, r); ctx.lineTo(-r, 0); ctx.closePath();
@@ -830,7 +851,7 @@
   // The glass label next to the hostile: its range to whoever attacks it (and time to
   // impact), else to the base.
   function placeCallout(f) {
-    const co = $('callout'), h = server.drones.find(d => d.hostile && d.north != null && !stale(d));
+    const co = $('callout'), live = server.drones.filter(d => d.hostile && d.north != null && !stale(d)), h = live.find(isSpotted) || live[0];
     if (!h || !overlay()) { co.hidden = true; return; }
     const [x, y] = toPx(...pos(h));
     if (x < f.x - 40 || x > f.x + f.w + 40 || y < f.y - 80 || y > f.y + f.h + 40) { co.hidden = true; return; }
@@ -918,13 +939,13 @@
       el.querySelector('.nm').textContent = callsign(d);
       box.appendChild(el);  // keeps the order
       const focus = !d.hostile && ENGAGED.includes(d.status);
-      el.className = 'card glass' + (focus ? ' focus' : '') + (d.hostile ? (spotted ? ' hostile' : ' unknown') : '') + (stale(d) ? ' stale' : '');
+      el.className = 'card glass' + (focus ? ' focus' : '') + (d.hostile ? (isSpotted(d) ? ' hostile' : ' unknown') : '') + (stale(d) ? ' stale' : '');
       const mode = d.nav_state ? d.nav_state.toLowerCase().replace(/_/g, ' ') : 'no mode';
       el.querySelector('.sub').textContent = d.armed == null ? 'no link' : `${d.armed ? 'armed' : 'disarmed'} · ${mode}`;
-      const tag = el.querySelector('.tag'), status = d.hostile && d.status !== 'no link' ? (spotted ? 'hostile' : 'unknown') : d.status;
+      const tag = el.querySelector('.tag'), status = d.hostile && d.status !== 'no link' ? (isSpotted(d) ? 'hostile' : 'unknown') : d.status;
       tag.className = 'tag ' + (d.hostile && status !== 'no link' ? status : TAGS[status] || '');
       tag.textContent = status;
-      tag.title = d.hostile ? `The target drone (attack.target_id), from the simulation; ${spotted ? 'a defender has spotted it' : 'no defender has spotted it yet'}`
+      tag.title = d.hostile ? `A target drone (attack.target_ids), from the simulation; ${isSpotted(d) ? 'a defender has spotted it' : 'no defender has spotted it yet'}`
         : d.attack_state ? `Attack node state: ${d.attack_state}` : 'From PX4 (no attack node running)';
       const lbl = el.querySelector('.lbl'), big = el.querySelector('.big b');
       if (d.hostile) {
@@ -949,7 +970,7 @@
 
   function renderSummary() {
     const ds = server.drones, linked = ds.filter(d => !stale(d));
-    const air = linked.filter(d => !d.hostile && d.armed).length, hos = spotted ? linked.filter(d => d.hostile).length : 0;
+    const air = linked.filter(d => !d.hostile && d.armed).length, hos = linked.filter(isSpotted).length;
     const eng = ds.filter(d => d.status === 'intercept' || d.status === 'target lost').length, none = ds.length - linked.length;
     $('tAir').textContent = air; $('tHos').textContent = hos; $('tEng').textContent = eng; $('tNo').textContent = none;
     $('tHosBox').classList.toggle('hot', hos > 0); $('tEngBox').classList.toggle('hot', eng > 0); $('tNoBox').classList.toggle('warn', none > 0);
@@ -1429,7 +1450,7 @@
         if (hist.length > HISTORY) hist.shift();
       }
       server = next;
-      spotted = isSpotted(next.drones);
+      spottedIds = spottedTargets(next.drones);
       $('linkDot').classList.add('ok');
       $('linkText').textContent = `${server.drones.length} drone${server.drones.length === 1 ? '' : 's'} · ${Math.round(1000 / POLL_MS)} Hz`;
       takeEvents(server.events); syncMap(); syncForm(); syncScan(); renderCards(); renderSummary();
