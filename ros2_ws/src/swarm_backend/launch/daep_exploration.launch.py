@@ -83,7 +83,8 @@ def nodes(context):
         # A lidar that sees all around (x500_lidar_360): no turning, and wait at each goal for a
         # steady scan. The lidar sees 60 deg up and further down than ALL_AROUND_VFOV.
         overrides |= all_around_overrides(float(arg('map_range')))
-        bridge_args += ['--hold-yaw', '--gimbal-down', '--settle', '0.8']
+        bridge_args += ['--hold-yaw', '--gimbal-down', '--settle', '0.8',
+                        '--sweep-every', '3']
     if center:
         bridge_args += ['--start', *center.split(',')]
 

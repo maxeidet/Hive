@@ -202,3 +202,56 @@ class GoalFollower:
             self._yaw = wrap(self._yaw + self.turn_step)
         d.set_position(*carrot(self._start, self._goal, d.position, self.lead), yaw=self._yaw)
         return False
+
+
+class GimbalSweep:
+    """Looks around with the gimbal at every `every`-th stop (0: never), for the map's colours:
+    6 directions tilted down, then straight down. step() is called at `rate_hz`."""
+
+    TILT, DOWN = -40, -90  # pitch, degrees
+    YAWS = (0, 60, 120, 180, -120, -60)
+    TOLERANCE = 3.0  # degrees
+    ARRIVE_S = 2.0  # longest wait for the gimbal at each look
+    LOOK_S = 0.4  # at each look, for a scan and a photo
+
+    def __init__(self, rate_hz: float, every: int = 3):
+        self.every = every
+        self.looks = [(self.TILT, yaw) for yaw in self.YAWS] + [(self.DOWN, 0)]
+        self._arrive_steps = round(self.ARRIVE_S * rate_hz)
+        self._look_steps = round(self.LOOK_S * rate_hz)
+        self._look = len(self.looks)  # nothing to do
+        self._waited = self._held = 0
+
+    @property
+    def active(self) -> bool:
+        return self._look < len(self.looks)
+
+    def start(self, stop_number: int) -> bool:
+        """Begin a sweep if this stop (counted from 0) is one for it."""
+        if self.every <= 0 or stop_number % self.every:
+            return False
+        self._look = self._waited = self._held = 0
+        return True
+
+    def step(self, gimbal: tuple[float, float] | None) -> tuple[float, float] | None:
+        """The (pitch, yaw) to aim at now, None when done. `gimbal`: where it points."""
+        if not self.active:
+            return None
+        if self._held or self._waited >= self._arrive_steps or self._there(gimbal):
+            self._held += 1
+            if self._held > self._look_steps:
+                self._look += 1
+                self._waited = self._held = 0
+                if not self.active:
+                    return None
+        self._waited += 1
+        return self.looks[self._look]
+
+    def _there(self, gimbal) -> bool:
+        if gimbal is None or not self._waited:  # not aimed there yet
+            return False
+        pitch, yaw = self.looks[self._look]
+        if abs(gimbal[0] - pitch) > self.TOLERANCE:
+            return False
+        off = (gimbal[1] - yaw + 180.0) % 360.0 - 180.0
+        return pitch == self.DOWN or abs(off) <= self.TOLERANCE  # yaw means nothing straight down

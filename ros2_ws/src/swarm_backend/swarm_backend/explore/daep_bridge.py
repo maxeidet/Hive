@@ -37,7 +37,7 @@ from std_msgs.msg import Bool
 
 from swarm_backend.config import default_config_path, load_config
 from swarm_backend.explore.goal_follower import (
-    DONE, NEW, FlightMonitor, GoalFollower, enu_quaternion, enu_to_ned, ned_to_enu, route_home)
+    DONE, NEW, FlightMonitor, GimbalSweep, GoalFollower, enu_quaternion, enu_to_ned, ned_to_enu, route_home)
 from swarm_backend.px4.px4_drone import PX4Drone
 from swarm_backend.runner import LAND_TIMEOUT_S, spinning, wait_until
 
@@ -50,11 +50,13 @@ STUCK_S = 45.0  # no closer to the goal for this long; the simulation can be slo
 
 class Bridge:
     def __init__(self, node: Node, drone: PX4Drone, follower: GoalFollower, rate_hz: float,
-                 world_frame: str, gimbal_down: bool = False):
+                 world_frame: str, gimbal_down: bool = False, sweep_every: int = 0):
         self.node, self.drone, self.follower = node, drone, follower
         self.log = node.get_logger()
         self.world_frame = world_frame
         self.gimbal_down = gimbal_down
+        self.sweep = GimbalSweep(rate_hz, sweep_every)
+        self._stops = 0
         self.flying = False  # set after take-off: publish the pose and take goals
         self.start = None  # NED position where the drone took off, set at take-off
         self.cruise_z = None  # NED z of the flight to the area
@@ -79,7 +81,8 @@ class Bridge:
             what = 'one turn on the spot' if msg.initial_motion else (
                 f'({msg.x:.1f}, {msg.y:.1f}, {msg.z:.1f}) m, yaw {math.degrees(msg.yaw):.0f} deg')
             self.log.info(f'Goal: {what}')
-        elif result == DONE and time.monotonic() - self._acked > REACK_S:
+        elif (result == DONE and not self.sweep.active
+              and time.monotonic() - self._acked > REACK_S):
             self._ack()
 
     def _on_completed(self, msg: Bool) -> None:
@@ -108,9 +111,19 @@ class Bridge:
         p.x, p.y, p.z = ned_to_enu(d.position)
         q.x, q.y, q.z, q.w = enu_quaternion(d.attitude)
         self._pose_pub.publish(pose)
-        if self.follower.step():
+        if self.sweep.active:  # DAEP gets its answer when the gimbal has looked around
+            aim = self.sweep.step(d.gimbal)
+            if aim is None:
+                d.aim_gimbal(-90.0, 0.0)
+                self.log.info('Gimbal sweep done')
+                self._ack()
+            else:
+                d.aim_gimbal(*aim)
+        elif self.follower.step():
             self.log.info('Goal reached')
-            self._ack()
+            stop, self._stops = self._stops, self._stops + 1
+            if not self.sweep.start(stop):
+                self._ack()
 
     def _ack(self) -> None:
         self._acked = time.monotonic()
@@ -197,6 +210,8 @@ def main() -> int:
                         help='seconds to wait at each goal, so a scan is taken while steady')
     parser.add_argument('--gimbal-down', action='store_true',
                         help='point the gimbal camera straight down while exploring')
+    parser.add_argument('--sweep-every', type=int, default=0, metavar='N',
+                        help='look around with the gimbal at every Nth goal (0: never)')
     parser.add_argument('--world-frame', default='world', help='frame_id of the pose')
     parser.add_argument('--timeout', type=float, default=900.0,
                         help='seconds to wait for each take-off step; long, because Gazebo '
@@ -211,7 +226,7 @@ def main() -> int:
                             args.lead, math.radians(args.turn_step), args.hold_yaw,
                             round(args.settle * config.rate_hz))
     bridge = Bridge(node, drone, follower, config.rate_hz, args.world_frame,
-                    args.gimbal_down)
+                    args.gimbal_down, args.sweep_every)
 
     # 'flying' until the first signal, 'returning' while flying back, 'landing' after.
     phase = ['flying']

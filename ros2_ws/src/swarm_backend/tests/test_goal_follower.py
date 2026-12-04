@@ -4,7 +4,7 @@ import math
 import pytest
 
 from swarm_backend.explore.goal_follower import (
-    ACTIVE, DONE, IGNORED, NEW, FlightMonitor, GoalFollower, carrot, enu_quaternion, enu_to_ned, ned_to_enu,
+    ACTIVE, DONE, IGNORED, NEW, FlightMonitor, GimbalSweep, GoalFollower, carrot, enu_quaternion, enu_to_ned, ned_to_enu,
     roll_pitch_yaw, route_home, swap_yaw, wrap)
 
 
@@ -166,3 +166,51 @@ def test_flight_monitor():
     m = FlightMonitor(5)  # slow progress is progress
     assert all(m.check(True, (0.0, y / 5, -20.0), up, a, b) is None for y in range(25))
     assert m.check(True, a, up, None, None) is None  # planning: waits as long as it likes
+
+
+# --- the gimbal sweep ------------------------------------------------------------------------
+
+def test_sweep_looks_and_stops():
+    s = GimbalSweep(10.0)
+    assert s.looks == [(-40, 0), (-40, 60), (-40, 120), (-40, 180), (-40, -120), (-40, -60), (-90, 0)]
+    assert [s.start(n) for n in range(5)] == [True, False, False, True, False]
+
+
+def test_sweep_off():
+    assert not GimbalSweep(10.0, every=0).start(0)
+
+
+def sweep_steps(gimbal_of):
+    s = GimbalSweep(10.0)
+    s.start(0)
+    n, aim = 0, s.step(None)
+    while aim is not None:
+        n += 1
+        aim = s.step(gimbal_of(aim))
+    return n
+
+
+def test_sweep_waits_for_the_gimbal_but_not_for_ever():
+    arrived, never = sweep_steps(lambda a: a), sweep_steps(lambda a: None)
+    assert 7 * 4 <= arrived <= 7 * 5 + 1   # 0.4 s a look
+    assert 7 * 20 <= never <= 7 * 25 + 1   # 2 s, then 0.4 s
+    # within 3 deg counts; 180 is -180
+    assert sweep_steps(lambda a: (a[0] + 2, a[1] - 2)) == arrived
+    assert sweep_steps(lambda a: (a[0], a[1] - 360)) == arrived
+    assert sweep_steps(lambda a: (a[0] + 5, a[1])) == never
+
+
+def test_sweep_straight_down_ignores_yaw():
+    down = sweep_steps(lambda a: a if a[0] > -80 else (-90, 77))  # yaw means nothing there
+    assert down == sweep_steps(lambda a: a)
+
+
+def test_sweep_is_active_until_done_and_can_start_again():
+    s = GimbalSweep(10.0, every=1)
+    assert not s.active and s.step(None) is None
+    for n in range(2):
+        s.start(n)
+        assert s.active
+        while s.step((0, 0)) is not None:
+            pass
+        assert not s.active
