@@ -52,7 +52,23 @@ surveillance_hostile() {
   docker exec "$CONTAINER" python3 -c "
 import yaml
 a = yaml.safe_load(open('$SWARM_CONFIG'))['attack']
-print(a['target_id'], a.get('second_target_id') or '')"
+print(a['target_id'])"
+}
+
+needed_drones() {
+  # The drones a run needs, as "COUNT|IDS|DEFENDERS": COUNT for `spawn COUNT` (the first
+  # COUNT entries of SWARM_CONFIG's drones, so the hostiles after the first N are not
+  # started), IDS every defender and hostile, DEFENDERS the ones with cameras. $1 = N
+  # hostiles of attack.target_ids (scaled.yaml); empty: attack.target_id alone.
+  docker exec "$CONTAINER" python3 -c "
+import yaml
+c = yaml.safe_load(open('$SWARM_CONFIG'))
+a, n = c['attack'], '$1'
+hostiles = (a.get('target_ids') or [a['target_id']])[:int(n)] if n else [a['target_id']]
+defenders = c['surveillance']['drone_ids']
+order = [d['id'] for d in c['drones']]
+count = max(order.index(i) for i in [*defenders, *hostiles]) + 1
+print(count, '|', *defenders, *hostiles, '|', *defenders)"
 }
 
 _not_ready() {

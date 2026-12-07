@@ -31,29 +31,13 @@ class DroneConfig:
 
 @dataclass(frozen=True)
 class InterceptConfig:
-    """One drone chasing a hostile drone (the `intercept:` section of swarm.yaml)."""
+    """One interceptor against one hostile drone: the MPC intercept and the intercept
+    evaluation (the `intercept:` section of swarm.yaml)."""
     interceptor_id: int = 2
     hostile_id: int = 0
     altitude: float = 50.0  # metres; both drones fly at this fixed altitude
-    standoff: float = 10.0  # metres behind the hostile drone while shadowing
-    standoff_sigmas: float = 3.0  # but at least this many sigmas of position uncertainty
-    capture_margin: float = 3.0  # intercept counts as done within standoff + this
-    min_separation: float = 5.0  # never command a point closer than this to the estimate
-    max_speed: float = 10.0  # m/s the interceptor is assumed to fly, for the lead point
     track_timeout: float = 3.0  # seconds without a fix before the target counts as lost
     use_gimbal: bool = True  # keep the gimbal camera pointed at the target
-    radar_topic: str = '/base/radar/hostile'
-    radar_rate_hz: float = 2.0
-    radar_position: Vector3 = (0.0, 0.0, 0.0)  # world NED
-    # Mock radar errors, 1 sigma.
-    radar_range_std: float = 3.5  # metres
-    radar_azimuth_std_deg: float = 1.0
-    radar_elevation_std_deg: float = 2.0
-    radar_radial_velocity_std: float = 0.5  # m/s
-    hostile_pattern: str = 'circle'  # line, circle, figure8 or random
-    hostile_speed: float = 4.0  # m/s
-    pattern_size: float = 80.0  # metres: line length, circle diameter, figure-8 width
-    seed: int = 0  # random waypoints and radar noise
     # Baseline evaluation (planning report, Interception > Evaluation and Tables
     # "assumptions" / "target-assumptions"). `altitude` above is the interceptor's h.
     hit_radius: float = 1.5  # metres: a hit is the interceptor this close to the target
@@ -118,7 +102,9 @@ class AttackConfig:
     the target on two topics (intercept/detection.py); the attack node flies on them."""
     attacker_id: int = 2  # the defender: a gimbal drone
     target_id: int = 0  # the hostile drone (the fake detector looks for this one)
-    second_target_id: int | None = None  # a second hostile flying in at once (--hostiles 2)
+    # Every hostile drone a scenario may fly (scenarios/scaled.yaml: 7-12, of which a run
+    # flies the first N). Empty: only target_id. When given, target_id must be its first.
+    target_ids: tuple = ()
     guard_altitude: float = 20.0  # metres above the attacker's start point, while searching
     search_heading_deg: float = 0.0  # where the hostile drone comes from, degrees from north
     search_pitch_deg: float = 10.0  # gimbal pitch while searching, degrees above the horizon
@@ -156,7 +142,7 @@ class SurveillanceConfig:
     altitude: float = 20.0  # metres above each defender's start point
     aim_beyond_arc: float = 30.0  # the camera aims this far beyond the arc
     sweep_deg_s: float = 30.0  # how fast the aim point crosses the sector, seen from the base
-    # The base station's rules (intercept/base_station.py). The detection range of the
+    # The base station's rules (swarm/base_station.py). The detection range of the
     # baseline detector is about 50 m, so these are small.
     leash_m: float = 200.0
     close_radius_m: float = 100.0
@@ -168,6 +154,9 @@ class SurveillanceConfig:
     track_expiry_s: float = 5.0  # a target not sighted for this long gets a new id
     status_hz: float = 2.0
     status_timeout_s: float = 5.0  # a defender silent this long is counted as lost
+    # Each defender faces straight out from the base along its slot (nose and lost-target
+    # search) instead of the threat heading; always so on the full circle (arc.facing_deg).
+    face_outward: bool = False
 
 
 @dataclass(frozen=True)
@@ -181,6 +170,11 @@ class SwarmConfig:
     detect: DetectConfig = dataclasses.field(default_factory=DetectConfig)
     attack: AttackConfig = dataclasses.field(default_factory=AttackConfig)
     surveillance: SurveillanceConfig = dataclasses.field(default_factory=SurveillanceConfig)
+
+    @property
+    def hostile_ids(self) -> tuple[int, ...]:
+        """attack.target_ids, or just attack.target_id when the config lists no others."""
+        return self.attack.target_ids or (self.attack.target_id,)
 
     def drone(self, drone_id: int) -> DroneConfig:
         for drone in self.drones:
@@ -233,15 +227,7 @@ def parse_config(data: dict, num_drones: int | None = None) -> SwarmConfig:
         if len(set(values)) != len(values):
             raise ValueError(f'Drone {field}s must be unique, got {values}')
 
-    attack = _parse_attack(data.get('attack') or {})
-    surveillance = _parse_surveillance(data.get('surveillance') or {})
-    second = attack.second_target_id
-    if second is not None and (second == attack.target_id or second in surveillance.drone_ids
-                               or second not in [d.id for d in drones]):
-        raise ValueError(f'attack: second_target_id {second} must be a drone in the config, '
-                         'not target_id and not a defender (surveillance.drone_ids)')
-
-    return SwarmConfig(
+    config = SwarmConfig(
         rate_hz=float(swarm['rate_hz']),
         takeoff_altitude=float(swarm['takeoff_altitude']),
         position_tolerance=float(swarm['position_tolerance']),
@@ -249,9 +235,14 @@ def parse_config(data: dict, num_drones: int | None = None) -> SwarmConfig:
         drones=drones,
         intercept=_parse_intercept(data.get('intercept') or {}),
         detect=_parse_section(DetectConfig, 'detect', data.get('detect') or {}),
-        attack=attack,
-        surveillance=surveillance,
+        attack=_parse_attack(data.get('attack') or {}),
+        surveillance=_parse_surveillance(data.get('surveillance') or {}),
     )
+    if config.attack.target_ids:  # checked here: only the whole config knows the defenders
+        both = set(config.attack.target_ids) & set(config.surveillance.drone_ids)
+        if both:
+            raise ValueError(f'attack.target_ids {sorted(both)} are also surveillance.drone_ids')
+    return config
 
 
 def _parse_section(cls, name: str, entry: dict):
@@ -269,8 +260,6 @@ def _parse_section(cls, name: str, entry: dict):
 
 
 def _parse_intercept(entry: dict) -> InterceptConfig:
-    if 'radar_position' in entry and len(entry['radar_position']) != 3:
-        raise ValueError('intercept: radar_position must be [x, y, z]')
     config = _parse_section(InterceptConfig, 'intercept', entry)
     if config.interceptor_id == config.hostile_id:
         raise ValueError('intercept: interceptor_id and hostile_id must differ')
@@ -279,13 +268,22 @@ def _parse_intercept(entry: dict) -> InterceptConfig:
 
 def _parse_attack(entry: dict) -> AttackConfig:
     types = {f.name: type(f.default) for f in dataclasses.fields(AttackConfig)}
-    types['second_target_id'] = int
     unknown = set(entry) - set(types)
     if unknown:
         raise ValueError(f'Unknown attack settings: {sorted(unknown)}')
-    config = AttackConfig(**{k: types[k](v) for k, v in entry.items()})
+    values = {k: types[k](v) for k, v in entry.items()}
+    if 'target_ids' in values:
+        values['target_ids'] = tuple(int(v) for v in values['target_ids'])
+    config = AttackConfig(**values)
     if config.attacker_id == config.target_id:
         raise ValueError('attack: attacker_id and target_id must differ')
+    if config.target_ids:
+        if len(set(config.target_ids)) != len(config.target_ids):
+            raise ValueError('attack: target_ids must not repeat')
+        if config.target_ids[0] != config.target_id:
+            raise ValueError('attack: target_id must be the first of target_ids')
+        if config.attacker_id in config.target_ids:
+            raise ValueError('attack: attacker_id is one of target_ids')
     if min(config.max_speed, config.fake_rate_hz, config.max_climb_speed,
            config.max_descent_speed) <= 0:
         raise ValueError('attack: speeds and fake_rate_hz must be positive')
@@ -311,6 +309,8 @@ def _parse_surveillance(entry: dict) -> SurveillanceConfig:
         raise ValueError('surveillance: drone_ids must be a non-empty list without repeats')
     if min(config.arc_deg, config.arc_radius, config.sweep_deg_s, config.status_hz) <= 0:
         raise ValueError('surveillance: arc_deg, arc_radius, sweep_deg_s and status_hz must be positive')
+    if config.arc_deg > 360.0:
+        raise ValueError('surveillance: arc_deg is at most 360 (the whole circle)')
     return config
 
 

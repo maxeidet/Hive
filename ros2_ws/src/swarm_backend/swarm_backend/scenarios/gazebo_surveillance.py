@@ -9,15 +9,20 @@
 
 The defenders are surveillance.drone_ids (gimbal drones 1-3), the hostile drone is
 attack.target_id (drone 4 in scenarios/surveillance.yaml; `spawn` starts it with the
-defenders). It cannot be drone 0: the start scripts run drone 0's PX4 as the container's
-own process, so stopping it stops the container.
+defenders), or with Options.hostiles the first N of attack.target_ids (scenarios/
+scaled.yaml: 7-12). None can be drone 0: the start scripts run drone 0's PX4 as the
+container's own process, so stopping it stops the container.
 
-Every run the hostile drone is restarted on the ground below its start point and climbs.
+Every run each hostile drone is restarted on the ground below its start point and climbs.
 A hit removes it: its PX4 is stopped and the model moved to a graveyard far outside the
-battle (GRAVEYARD_ENU). The base station gets a `kill` event and the defender, which
-survives, flies back to its slot. A defender can still tumble in Gazebo after a hit; if one
-has crashed, the base station counts it as lost and the others carry on. At the end the
-defenders land at their slots and the hostile drone is started again at its spawn point.
+battle (GRAVEYARD_ENU; several lie GRAVEYARD_SPACING_M apart). The base station gets a
+`kill` event and the defender, which survives, flies back to its slot. A defender can
+still tumble in Gazebo after a hit, or crash otherwise (scenarios/crash.py says when): it
+sits out the rest of the run, and between runs it is respawned the way the hostile drone
+is (PX4 stopped, the model set upright on the ground right below its slot, a new PX4),
+climbs to its slot and patrols again (`respawned` event to the base station). At the end
+the defenders land at their slots and the hostile drones are started again at their
+spawn points.
 
 Runs in the container (it starts PX4 processes and calls `gz`).
 """
@@ -34,21 +39,22 @@ from pathlib import Path
 
 from std_msgs.msg import String
 
-from swarm_backend import ground_truth
-from swarm_backend.intercept import surveillance_msgs as msgs
+from swarm_backend.sim import ground_truth
+from swarm_backend.swarm import messages as msgs
 from swarm_backend.nodes.base_station_node import BaseStationNode
 from swarm_backend.nodes.fake_detection import FakeDetectionNode, GazeboTruth
 from swarm_backend.nodes.hivemind_node import Hivemind
 from swarm_backend.nodes.patrol_node import PatrolNode
-from swarm_backend.intercept.inbound import plan_birds
+from swarm_backend.evaluation.inbound import plan_birds
 from swarm_backend.px4.observer import DroneObserver
 from swarm_backend.px4.px4_drone import PX4Drone
 from swarm_backend.runner import LAND_TIMEOUT_S, wait_until
-from swarm_backend.save_images import drone_names
+from swarm_backend.datagen.save_images import drone_names
+from swarm_backend.scenarios.crash import Crash, CrashWatch, misplaced, tilt_deg
 from swarm_backend.scenarios.surveillance import (
     SETUP_TIMEOUT_S, SLOT_TOLERANCE_M, SurveillanceWorld)
 from swarm_backend.scenarios.bird_flight import BirdFlight
-from swarm_backend.sensor_view import find_sensors
+from swarm_backend.sim.sensor_view import find_sensors
 from swarm_backend.swarm.manager import SwarmManager
 from swarm_backend.swarm.swarm import Swarm
 
@@ -62,21 +68,7 @@ PLACE_ATTEMPTS = 3
 # Where a shot-down hostile drone goes (Gazebo ENU x, y): on the ground at the far corner of
 # the 1000 x 1000 m ground plane, far outside the forest and every camera's range.
 GRAVEYARD_ENU = (450.0, -450.0)
-# A second hostile's spot (fly_many): 20 m away, inside the films' graveyard radius
-# (demo/takes.py GRAVEYARD_M, camera_video.Tracker), so they treat it the same.
-GRAVEYARD2_ENU = (450.0, -430.0)
-
-
-@dataclasses.dataclass
-class _Hostile:
-    """One hostile drone: its Gazebo model, PX4 process, ROS drone and graveyard spot."""
-    id: int
-    name: str
-    drone: object  # PX4Drone
-    manager: object  # SwarmManager of it alone
-    px4: object  # Px4Process
-    graveyard: tuple
-    pose: tuple | None = None  # (xyz ENU, quaternion) from Gazebo
+GRAVEYARD_SPACING_M = 15.0  # between shot-down hostiles, going west
 POLL_S = 0.05
 HOSTILE_SPEED_MARGIN = 3.0  # m/s above the track speed for the hostile's PX4 limit
 PX4_MIN_SPEED_LIMIT = 12.0  # PX4's default MPC_XY_VEL_MAX
@@ -84,14 +76,12 @@ PX4_MIN_SPEED_LIMIT = 12.0  # PX4's default MPC_XY_VEL_MAX
 
 # --- Gazebo and PX4 processes (this runs in the container) -------------------------
 
-def find_scene(defender_ids, hostile_id) -> tuple[str, dict[int, str], dict[int, str]]:
-    """`hostile_id`: one id or a tuple of them."""
+def find_scene(defender_ids, hostile_ids) -> tuple[str, dict[int, str], dict[int, str]]:
     """(world, model names by drone id, camera link by defender) from Gazebo, or a
     RuntimeError saying what to start."""
     gz_topics = subprocess.run(
         ['gz', 'topic', '-l'], capture_output=True, text=True, check=True).stdout.split()
     world, names = drone_names(gz_topics)
-    hostile_ids = hostile_id if isinstance(hostile_id, tuple) else (hostile_id,)
     missing = [i for i in (*defender_ids, *hostile_ids) if i not in names]
     if missing:
         raise RuntimeError(
@@ -115,6 +105,26 @@ def px4_pid(instance: int) -> int | None:
     return int(out[0]) if out else None
 
 
+# A PX4 starting next to others can fail to set up its link to ROS: the one MicroXRCE agent
+# (it outlives every PX4 in the container) answers late while it is still clearing the
+# sessions of the PX4s that were stopped, PX4 logs "create entities failed ... pubs init
+# failed", and that PX4 then exits instead of retrying. So PX4s are started one at a time,
+# each until its link is up (the first data writer it creates), and started again if it fails.
+DDS_SETUP_TIMEOUT_S = 60.0
+DDS_SETUP_ATTEMPTS = 3
+DDS_UP = 'data writer'  # "successfully created rt/px4_N/fmu/out/... data writer": linked
+DDS_FAILED = ('init failed', 'create entities failed')
+
+
+def dds_state(log_text: str) -> str | None:
+    """'up', 'failed', or None (still setting up) from a PX4 log."""
+    if any(f in log_text for f in DDS_FAILED):
+        return 'failed'
+    if DDS_UP in log_text:
+        return 'up'
+    return None
+
+
 class Px4Process:
     """Stops and starts one PX4 instance the way mount-backend.sh does, with the
     environment and folder of the one that ran first (model, world, HEADLESS)."""
@@ -123,7 +133,7 @@ class Px4Process:
         self.instance = instance
         pid = px4_pid(instance)
         if pid is None:
-            raise RuntimeError(f'PX4 instance {instance} (the hostile drone) is not running. '
+            raise RuntimeError(f'PX4 instance {instance} (drone {instance}) is not running. '
                                'Start it with `./mount-backend.sh spawn` (SWARM_CONFIG = '
                                'scenarios/surveillance.yaml)')
         with open(f'/proc/{pid}/environ', 'rb') as f:
@@ -151,12 +161,40 @@ class Px4Process:
         env = dict(self.env)
         env.pop('PX4_GZ_MODEL_POSE', None)
         env['PX4_GZ_MODEL_NAME'] = model_name
+        env['PX4_PARAM_UXRCE_DDS_SYNCT'] = '0'  # its own clock in its stamps (see px4_drone.py)
         log = open(f'/tmp/px4_{self.instance}.log', 'w')
         # -d: no PX4 shell, so it needs no terminal.
         subprocess.Popen(['/usr/local/bin/ros2-entrypoint.sh', 'px4-gazebo', '-i',
                           str(self.instance), '-d'],
                          env=env, cwd=self.cwd, stdin=subprocess.DEVNULL, stdout=log,
                          stderr=subprocess.STDOUT, start_new_session=True)
+
+    def start_linked(self, model_name: str, log=None) -> None:
+        """start(), and wait until PX4's link to ROS is set up; a PX4 whose setup fails (or
+        that exits) is started again, up to DDS_SETUP_ATTEMPTS times (see DDS_SETUP_*)."""
+        path = f'/tmp/px4_{self.instance}.log'
+        for attempt in range(1, DDS_SETUP_ATTEMPTS + 1):
+            self.start(model_name)
+            deadline = time.monotonic() + DDS_SETUP_TIMEOUT_S
+            state = None
+            while state is None and time.monotonic() < deadline:
+                time.sleep(0.25)
+                try:
+                    with open(path, errors='replace') as f:
+                        state = dds_state(f.read())
+                except OSError:
+                    pass
+                if state is None and px4_pid(self.instance) is None:
+                    state = 'exited'
+            if state == 'up':
+                return
+            if log is not None:
+                log.warning(f'PX4 {self.instance}: link to ROS not set up '
+                            f'({state or "timed out"}), attempt {attempt}/{DDS_SETUP_ATTEMPTS}')
+            self.stop()
+            time.sleep(1.0)
+        raise RuntimeError(f'PX4 {self.instance} could not set up its link to ROS in '
+                           f'{DDS_SETUP_ATTEMPTS} attempts (see {path})')
 
 
 def set_model_pose(world: str, name: str, east: float, north: float, up: float = 0.3) -> bool:
@@ -182,13 +220,6 @@ def stop_motors(model_name: str, motors: int = 4) -> bool:
     return result.returncode == 0
 
 
-def tilt_deg(q) -> float:
-    """How far a body leans from upright (degrees), from its (x, y, z, w) quaternion."""
-    x, y, z, w = q
-    up_z = 1.0 - 2.0 * (x * x + y * y)  # world z of the body's up axis
-    return math.degrees(math.acos(max(-1.0, min(1.0, up_z))))
-
-
 def detector_running(drone_id: int) -> bool:
     return subprocess.run(['pgrep', '-f', f'swarm_backend.detect.live --id {drone_id}( |$)'],
                           capture_output=True).returncode == 0
@@ -205,41 +236,44 @@ class GazeboSurveillance(SurveillanceWorld):
         super().__init__(swarm_config, options)
         self.node = node
         self.log = node.get_logger()
-        if self.hostile_id == 0:
-            raise RuntimeError('attack.target_id is 0, but the scenario restarts the hostile '
-                               "drone's PX4 every run, and drone 0's PX4 runs the container. "
-                               'Use a separate hostile drone (drone 4 in '
+        if 0 in self.hostile_ids:
+            raise RuntimeError('A hostile drone is drone 0, but the scenario restarts the '
+                               "hostile drones' PX4 every run, and drone 0's PX4 runs the "
+                               'container. Use a separate hostile drone (drone 4 in '
                                'scenarios/surveillance.yaml)')
 
         self.world, self.names, self.cameras = find_scene(self.ids, self.hostile_ids)
+        self.hostile_px4 = {h: Px4Process(h) for h in self.hostile_ids}
+        self.defender_px4 = {i: Px4Process(i) for i in self.ids}  # to respawn crashed ones
+        self.crash_watch = CrashWatch()  # watching from setup() until stop_and_land()
         # Everything is timed on Gazebo's simulation clock: steady however slowly Gazebo
         # runs, unlike PX4's time stamps, which jump when its time sync adjusts.
         self.truth = GazeboTruth(self.world)
+        self.truth.listeners.append(self._on_truth)
+        self._model_poses = {}  # model name -> (xyz ENU, quaternion) of the drones, from Gazebo
+        self._bodies = {}  # defender id -> body position (world NED), from Gazebo
+        self._away_from_spawn: set[int] = set()  # defenders whose PX4 started elsewhere
 
         self.patrols = {i: PatrolNode(node, self.swarm_config, i, clock=self.clock,
                                       guidance=options.guidance)
                         for i in self.ids}
         self.defenders = SwarmManager(Swarm([p.drone for p in self.patrols.values()]),
                                       TOLERANCE_M)
-        self._h: dict[int, _Hostile] = {}
-        for k, h in enumerate(self.hostile_ids):
-            drone = PX4Drone(node, swarm_config.drone(h), rate_hz=swarm_config.rate_hz)
-            self._h[h] = _Hostile(h, self.names[h], drone, SwarmManager(Swarm([drone]), TOLERANCE_M),
-                                  Px4Process(h), GRAVEYARD_ENU if k == 0 else GRAVEYARD2_ENU)
-        # The single-hostile code's names for the first one (attack.target_id)
-        first = self._h[self.hostile_id]
-        self.hostile, self.hostile_manager, self.px4 = first.drone, first.manager, first.px4
-        self.truth.listeners.append(self._on_truth)  # once the hostiles above exist
+        self.hostiles = {h: PX4Drone(node, swarm_config.drone(h), rate_hz=swarm_config.rate_hz)
+                         for h in self.hostile_ids}
+        self.hostile = self.hostiles[self.hostile_id]
         self.station: BaseStationNode | None = None  # once Gazebo's clock runs
         fake = options.detector != 'real'
+        # The fake detectors look for the hostile drones this world flies (the nearest).
         self.fakes = [
-            FakeDetectionNode(node, dataclasses.replace(self.attack_config, attacker_id=i),
+            FakeDetectionNode(node, dataclasses.replace(self.attack_config, attacker_id=i,
+                                                        target_ids=self.hostile_ids),
                               self.truth, self.names, self.cameras[i])
             for i in self.ids] if fake else []
         # The defenders are friendly: the hivemind broadcasts where they are on
         # /hive/friendlies, and every real detector (detect/live.py) marks a track that
         # points at one of them as a friend, so it is never locked or reported. Only
-        # surveillance.drone_ids: the hostile drone (attack.target_id) is never on it.
+        # surveillance.drone_ids: the hostile drones are never on it.
         # Every other drone in the config (drone 0, which runs the container and stands in
         # the base) is ours too: without it, a defender that sees it reports a target.
         bystanders = [DroneObserver(node, d) for d in swarm_config.drones
@@ -257,34 +291,22 @@ class GazeboSurveillance(SurveillanceWorld):
     # --- callbacks ------------------------------------------------------------
 
     def _on_timer(self) -> None:
-        if self.flight is not None:
-            self.flight.step()
-        for f in self.flights:
+        for f in list(self.flights.values()):
             f.step()
 
     def _on_truth(self, stamp: float, poses) -> None:
-        for h in self._h.values():
-            model = next((p for p in poses if p[0] == h.name), None)
-            if model is not None:
-                h.pose = (model[2], model[3])
+        drones = {self.names[i] for i in (*self.ids, *self.hostile_ids)}
+        for p in poses:
+            if p[0] in drones:
+                self._model_poses[p[0]] = (p[2], p[3])
         bodies = {i: ground_truth.body_position(poses, self.names[i]) for i in self.ids}
-        if self._multi_judges is not None:
-            self.observe_truth_many(stamp, bodies, {
-                h.id: ground_truth.body_position(poses, h.name) for h in self._h.values()})
-            return
-        hostile = ground_truth.body_position(poses, self.names[self.hostile_id])
-        self.observe_truth(stamp, bodies, hostile, lambda: {
+        self._bodies = bodies
+        for i in self.ids:
+            pose = self._model_poses.get(self.names[i])
+            self.crash_watch.update(stamp, i, bodies[i], None if pose is None else pose[1])
+        hostiles = {h: ground_truth.body_position(poses, self.names[h]) for h in self.hostile_ids}
+        self.observe_truth(stamp, bodies, hostiles, lambda: {
             i: ground_truth.camera_pose(poses, self.names[i], self.cameras[i]) for i in self.ids})
-
-    @property
-    def _hostile_pose(self):
-        return self._h[self.hostile_id].pose
-
-    def _hostile(self, hostile_id: int | None) -> _Hostile:
-        return self._h[self.hostile_id if hostile_id is None else hostile_id]
-
-    def hostile_drone(self, hostile_id: int):
-        return self._h[hostile_id].drone
 
     def _on_sighting(self, msg) -> None:
         now = self.clock()
@@ -302,125 +324,120 @@ class GazeboSurveillance(SurveillanceWorld):
     def pause(self) -> None:
         time.sleep(POLL_S)
 
-    def move_hostile(self, east: float, north: float, hostile_id: int | None = None) -> None:
-        h = self._hostile(hostile_id)
-        if not set_model_pose(self.world, h.name, east, north):
-            self.log.warning(f'Gazebo did not confirm moving {h.name}')
+    def move_hostile(self, hostile_id: int, east: float, north: float) -> None:
+        name = self.names[hostile_id]
+        if not set_model_pose(self.world, name, east, north):
+            self.log.warning(f'Gazebo did not confirm moving {name}')
 
     def remove_hostile(self, hostile_id: int | None = None) -> None:
         """Shot down (or out of the way for the next run): the model moved to the
         graveyard, far outside the battle, then its PX4 stopped. In that order: stopping PX4
         takes seconds, and a hostile drone falling with its motors off is a target the
-        other defenders chase down into the trees."""
-        h = self._hostile(hostile_id)
-        self.move_hostile(*h.graveyard, hostile_id=h.id)
-        self.stop_hostile_px4(h.id)
+        other defenders chase down into the trees. None: every hostile drone."""
+        for h in (self.hostile_ids if hostile_id is None else (hostile_id,)):
+            east, north = GRAVEYARD_ENU
+            self.move_hostile(h, east - GRAVEYARD_SPACING_M * self.hostile_ids.index(h), north)
+            self.stop_hostile_px4(h)
 
-    def stop_hostile_px4(self, hostile_id: int | None = None) -> None:
+    def stop_hostile_px4(self, hostile_id: int) -> None:
         """Its PX4 stopped and its motors with it (stop_motors)."""
-        h = self._hostile(hostile_id)
-        h.px4.stop()
-        if not stop_motors(h.name):
-            self.log.warning(f'Could not stop the motors of {h.name}')
+        self.hostile_px4[hostile_id].stop()
+        name = self.names[hostile_id]
+        if not stop_motors(name):
+            self.log.warning(f'Could not stop the motors of {name}')
 
-    def set_hostile_down(self, east: float, north: float, hostile_id: int | None = None) -> None:
+    def set_hostile_down(self, hostile_id: int, east: float, north: float) -> None:
         """The hostile model upright and still on the ground at (east, north), Gazebo ENU,
-        its PX4 stopped. Moved again if it does not stand (up to PLACE_ATTEMPTS times)."""
-        h = self._hostile(hostile_id)
+        its PX4 stopped."""
+        self.set_down(self.names[hostile_id], east, north, f'hostile drone {hostile_id}')
+
+    def set_down(self, name: str, east: float, north: float, what: str) -> None:
+        """A drone model (its PX4 stopped) upright and still on the ground at (east, north),
+        Gazebo ENU: teleported there, and again if it does not stand (up to
+        PLACE_ATTEMPTS times)."""
+        self.set_down_many({name: (east, north, what)})
+
+    def set_down_many(self, places: dict) -> None:
+        """set_down for several models at once (name -> (east, north, what)): all teleported,
+        one settle for all of them, and only the ones that do not stand moved again. Each
+        ends as set_down leaves it; a wave's hostiles take one settle instead of one each."""
+        todo = dict(places)
         for attempt in range(1, PLACE_ATTEMPTS + 1):
-            self.move_hostile(east, north, hostile_id=h.id)
+            for name, (east, north, _) in todo.items():
+                if not set_model_pose(self.world, name, east, north):
+                    self.log.warning(f'Gazebo did not confirm moving {name}')
             self.wait_sim(SETTLE_ON_GROUND_S / 2)
-            before = h.pose
+            before = {name: self._model_poses.get(name) for name in todo}
             self.wait_sim(SETTLE_ON_GROUND_S / 2)
-            after = h.pose
-            if before is None or after is None:
-                return  # no poses: nothing to check
-            tilt, moved = tilt_deg(after[1]), math.dist(before[0], after[0])
-            if tilt <= UPRIGHT_MAX_TILT_DEG and moved <= STILL_M:
+            failed = {}
+            for name, place in todo.items():
+                after = self._model_poses.get(name)
+                if before[name] is None or after is None:
+                    continue  # no poses: nothing to check
+                tilt, moved = tilt_deg(after[1]), math.dist(before[name][0], after[0])
+                if tilt <= UPRIGHT_MAX_TILT_DEG and moved <= STILL_M:
+                    continue
+                what = place[2]
+                self.log.warning(f'{what[0].upper() + what[1:]} not standing after the move '
+                                 f'(tilt {tilt:.0f} deg, moved {moved:.2f} m), '
+                                 f'attempt {attempt}/{PLACE_ATTEMPTS}')
+                stop_motors(name)
+                failed[name] = place
+            if not failed:
                 return
-            self.log.warning(f'Hostile drone {h.id} not standing after the move (tilt {tilt:.0f} '
-                             f'deg, moved {moved:.2f} m), attempt {attempt}/{PLACE_ATTEMPTS}')
-            stop_motors(h.name)
-        raise RuntimeError(f'The hostile drone {h.id} does not stand still at E {east:+.0f} '
-                           f'N {north:+.0f} m (see Gazebo)')
+            todo = failed
+        east, north, what = next(iter(todo.values()))
+        raise RuntimeError(f'{what[0].upper() + what[1:]} does not stand still at '
+                           f'E {east:+.0f} N {north:+.0f} m (see Gazebo)')
 
-    def respawn_hostile(self, north: float, east: float, hostile_id: int | None = None) -> None:
-        """A fresh hostile drone on the ground at (north, east), connected and ready: the
-        same Gazebo model, moved there, with a new PX4 attached to it."""
-        h = self._hostile(hostile_id)
-        self.stop_hostile_px4(h.id)
-        time.sleep(1.0)  # its last messages
-        self.log.info(f'Starting hostile drone {h.id} at N {north:+.0f} E {east:+.0f} m')
-        self.set_hostile_down(east, north, hostile_id=h.id)
-        h.drone.reset((north, east, 0.0))
-        h.px4.start(h.name)
-        log = f'/tmp/px4_{h.id}.log'
-        wait_until(h.manager.connected, RESPAWN_TIMEOUT_S,
-                   f'the hostile drone {h.id} to connect (see {log})')
-        wait_until(h.manager.ready, RESPAWN_TIMEOUT_S,
-                   f"the hostile drone {h.id}'s pre-flight checks (see {log})")
-
-    def place_hostiles(self, legs: list) -> None:
-        """Every leg's hostile hovering at its start, prepared together: their PX4s restarted
-        at once, then one climb and one flight to the start points (one after the other took
-        about 85 s per hostile at the sim's 0.37x, check-two)."""
-        if len(legs) < 2:
-            super().place_hostiles(legs)
-            return
-        hs = [(self._hostile(leg.hostile_id), leg) for leg in legs]
-        for h, _ in hs:
-            self.stop_hostile_px4(h.id)
+    def respawn_hostiles(self, starts: dict) -> SwarmManager:
+        """Fresh hostile drones on the ground, each at its (north, east) in `starts`,
+        connected and ready: the same Gazebo models, moved there, with new PX4s attached.
+        Returns a SwarmManager for them."""
+        for h in starts:
+            self.stop_hostile_px4(h)
         time.sleep(1.0)  # their last messages
-        for h, leg in hs:
-            north, east = leg.start[0], leg.start[1]
-            self.log.info(f'Starting hostile drone {h.id} at N {north:+.0f} E {east:+.0f} m')
-            self.set_hostile_down(east, north, hostile_id=h.id)
-            h.drone.reset((north, east, 0.0))
-            h.px4.start(h.name)
-        for h, _ in hs:
-            log = f'/tmp/px4_{h.id}.log'
-            wait_until(h.manager.connected, RESPAWN_TIMEOUT_S,
-                       f'the hostile drone {h.id} to connect (see {log})')
-            wait_until(h.manager.ready, RESPAWN_TIMEOUT_S,
-                       f"the hostile drone {h.id}'s pre-flight checks (see {log})")
-        for h, leg in hs:
-            self.set_hostile_param('MPC_XY_VEL_MAX', max(PX4_MIN_SPEED_LIMIT,
-                                                         leg.speed + HOSTILE_SPEED_MARGIN),
-                                   hostile_id=h.id)
-            altitude = h.drone.home[2] - leg.start[2]
-            self.log.info(f'Hostile {h.id} taking off to {altitude:.0f} m')
-            h.manager.takeoff(altitude)
-        wait_until(lambda: all(h.manager.all_reached() for h, _ in hs), SETUP_TIMEOUT_S,
-                   'the hostile drones to climb')
-        for h, leg in hs:
-            goal = leg.goal if leg.path is None else leg.path[1]
-            h.drone.set_position(*leg.start, yaw=math.atan2(goal[1] - leg.start[1],
-                                                            goal[0] - leg.start[0]))
-        wait_until(lambda: all(h.drone.reached(TOLERANCE_M) for h, _ in hs), SETUP_TIMEOUT_S,
-                   'the hostile drones at their start points')
+        for h, (north, east) in starts.items():
+            self.log.info(f'Starting hostile drone {h} at N {north:+.0f} E {east:+.0f} m')
+        # All on the ground at once (one settle for the wave), then their PX4s.
+        self.set_down_many({self.names[h]: (east, north, f'hostile drone {h}')
+                            for h, (north, east) in starts.items()})
+        for h, (north, east) in starts.items():
+            self.hostiles[h].reset((north, east, 0.0))
+            self.hostile_px4[h].start_linked(self.names[h], self.log)
+        manager = SwarmManager(Swarm([self.hostiles[h] for h in starts]), TOLERANCE_M)
+        logs = ', '.join(f'/tmp/px4_{h}.log' for h in starts)
+        wait_until(manager.connected, RESPAWN_TIMEOUT_S,
+                   f'the hostile drones {list(starts)} to connect (see {logs})')
+        wait_until(manager.ready, RESPAWN_TIMEOUT_S,
+                   f"the hostile drones' pre-flight checks (see {logs})")
+        return manager
 
-    def place_hostile(self, start, goal, speed, hostile_id: int | None = None) -> None:
-        h = self._hostile(hostile_id)
-        self.respawn_hostile(start[0], start[1], hostile_id=h.id)
-        self.set_hostile_param('MPC_XY_VEL_MAX', max(PX4_MIN_SPEED_LIMIT,
-                                                     speed + HOSTILE_SPEED_MARGIN), hostile_id=h.id)
-        altitude = h.drone.home[2] - start[2]
-        self.log.info(f'Hostile {h.id} taking off to {altitude:.0f} m')
-        h.manager.takeoff(altitude)
-        wait_until(h.manager.all_reached, SETUP_TIMEOUT_S, f'the hostile drone {h.id} to climb')
-        yaw = math.atan2(goal[1] - start[1], goal[0] - start[0])
-        h.drone.set_position(*start, yaw=yaw)
-        wait_until(lambda: h.drone.reached(TOLERANCE_M), SETUP_TIMEOUT_S,
-                   f'the hostile drone {h.id} at its start point')
+    def place_hostiles(self, placements) -> None:
+        manager = self.respawn_hostiles({h: (start[0], start[1])
+                                         for h, start, _, _ in placements})
+        for h, start, _, speed in placements:
+            self.set_hostile_param(h, 'MPC_XY_VEL_MAX',
+                                   max(PX4_MIN_SPEED_LIMIT, speed + HOSTILE_SPEED_MARGIN))
+            altitude = self.hostiles[h].home[2] - start[2]
+            self.log.info(f'Hostile {h} taking off to {altitude:.0f} m')
+            manager.takeoff(altitude, [h])
+        wait_until(manager.all_reached, SETUP_TIMEOUT_S, 'the hostile drones to climb')
+        for h, start, toward, _ in placements:
+            yaw = math.atan2(toward[1] - start[1], toward[0] - start[0])
+            self.hostiles[h].set_position(*start, yaw=yaw)
+        wait_until(lambda: all(self.hostiles[h].reached(TOLERANCE_M) for h, *_ in placements),
+                   SETUP_TIMEOUT_S, 'the hostile drones at their start points')
+
 
     BIRDS_LOG = '/tmp/surveillance_birds.log'
 
     def start_extras(self, start, goal, speed) -> None:
-        """`birds` birds around the hostile's start, flying over the base (intercept/inbound.py
+        """`birds` birds around the hostile's start, flying over the base (evaluation/inbound.py
         plan_birds), named bird_<n> so the pose log and the films find them."""
         if self.birds <= 0:
             return
-        from swarm_backend.birds import KINDS
+        from swarm_backend.sim.birds import KINDS
         base = self.swarm_config.surveillance.base_position
         plans = plan_birds(self.birds, [tuple(start)], (base[0], base[1]), list(KINDS), speed,
                            random.Random(self.bird_seed), prefix='bird_')
@@ -432,18 +449,96 @@ class GazeboSurveillance(SurveillanceWorld):
         flight, self._bird_flight = getattr(self, '_bird_flight', None), None
         if flight is not None and not flight.stop():
             self.log.warning('The bird process did not stop; birds may be left in Gazebo')
-
     def report_kill(self, drone_id: int) -> None:
         self._events.publish(String(data=msgs.encode_event(msgs.EventMsg(drone_id, 'kill'))))
 
-    def set_hostile_param(self, name: str, value: float, hostile_id: int | None = None) -> None:
+    # --- crashed defenders ------------------------------------------------------
+
+    def crashed(self) -> dict[int, Crash]:
+        return self.crash_watch.crashes()
+
+    def respawn_defenders(self, drone_ids: list[int]) -> None:
+        for i in drone_ids:
+            self.respawn_defender(i)
+
+    def respawn_defender(self, drone_id: int) -> None:
+        """A crashed defender started again: its PX4 stopped, the model teleported upright
+        onto the ground right below its slot, a new PX4, then it climbs straight up to the
+        slot and patrols its sector again. Like respawn_hostile; teleporting it into the
+        air instead does not work, as a new PX4 must arm standing still on the ground."""
+        p = self.patrols[drone_id]
+        p.patrol.stop()
+        north, east, _ = p.patrol.slot_point
+        self.log.info(f'Respawning drone {drone_id} below its slot at N {north:+.0f} '
+                      f'E {east:+.0f} m')
+        # Its PX4 now counts positions from there, not from its spawn point: put it back
+        # there after landing (stop_and_land), so the next process finds it as configured.
+        self._away_from_spawn.add(drone_id)
+        one = self.restart_defender_at(drone_id, north, east)
+        self.log.info(f'Drone {drone_id} taking off to {self.surv.altitude} m')
+        one.takeoff(self.surv.altitude)
+        wait_until(one.all_reached, SETUP_TIMEOUT_S, f'drone {drone_id} to climb')
+        self.crash_watch.clear([drone_id])  # flying again: a new crash counts
+        p.patrol.start()  # to its slot, right above
+        self._events.publish(String(data=msgs.encode_event(
+            msgs.EventMsg(drone_id, 'respawned'))))
+
+    def restart_defender_at(self, drone_id: int, north: float, east: float) -> SwarmManager:
+        """A defender's PX4 stopped, the model set upright on the ground at (north, east),
+        world NED, and a new PX4 started there, connected and through its pre-flight
+        checks. Returns a SwarmManager for just that drone.
+
+        PX4 reports positions from where it started, and PX4Drone adds `home` to make them
+        world positions; reset() sets `home` to the new start. Every other process (the
+        next scenario, mount-backend.sh) takes `home` from the config's spawn point, so a
+        PX4 started anywhere else must be started at the spawn point again before this
+        process ends (stop_and_land)."""
+        p, name = self.patrols[drone_id], self.names[drone_id]
+        self.defender_px4[drone_id].stop()
+        if not stop_motors(name):
+            self.log.warning(f'Could not stop the motors of {name}')
+        time.sleep(1.0)  # its last messages
+        self.set_down(name, east, north, f'drone {drone_id}')
+        p.drone.reset((north, east, 0.0))
+        self.defender_px4[drone_id].start_linked(name, self.log)
+        log = f'/tmp/px4_{drone_id}.log'
+        one = SwarmManager(Swarm([p.drone]), TOLERANCE_M)
+        wait_until(one.connected, RESPAWN_TIMEOUT_S, f'drone {drone_id} to connect (see {log})')
+        wait_until(one.ready, RESPAWN_TIMEOUT_S, f"drone {drone_id}'s pre-flight checks (see {log})")
+        return one
+
+    def restart_at_spawn(self, drone_id: int) -> None:
+        """A defender on the ground, its PX4 restarted at its configured spawn point."""
+        north, east, _ = self.swarm_config.drone(drone_id).spawn_ned
+        self.log.info(f'Starting drone {drone_id} again at its spawn point')
+        self.restart_defender_at(drone_id, north, east)
+        self._away_from_spawn.discard(drone_id)
+
+    def check_homes(self) -> None:
+        """Before take-off: every defender's PX4 position must match where Gazebo has it.
+        A PX4 started somewhere other than the config's spawn point (a respawn in a process
+        that did not end normally) puts the drone, and what the hivemind tells the
+        detectors about it, that far off. Such a drone is restarted at its spawn point."""
+        wait_until(lambda: all(self._bodies.get(i) is not None for i in self.ids), 30,
+                   "the defenders' poses from Gazebo")
+        bad = misplaced({i: self.patrols[i].drone.position for i in self.ids},
+                        self._bodies)
+        for i, off in sorted(bad.items()):
+            if self.patrols[i].drone.armed:
+                raise RuntimeError(
+                    f'Drone {i} is {off:.0f} m from where its PX4 thinks it is, and armed. '
+                    'Land it, then start the scenario again.')
+            self.log.warning(f"Drone {i}'s PX4 is {off:.0f} m off from Gazebo (started away "
+                             'from its spawn point): restarting it there')
+            self.restart_at_spawn(i)
+
+    def set_hostile_param(self, hostile_id: int, name: str, value: float) -> None:
         """Set a PX4 parameter on a hostile drone (e.g. its speed limit)."""
-        hid = self._hostile(hostile_id).id
         result = subprocess.run(['/opt/px4-gazebo/bin/px4-param', '--instance',
-                                 str(hid), 'set', name, str(value)],
+                                 str(hostile_id), 'set', name, str(value)],
                                 capture_output=True, text=True)
         if result.returncode != 0:
-            self.log.warning(f'Could not set {name} on drone {hid}: '
+            self.log.warning(f'Could not set {name} on drone {hostile_id}: '
                              f'{(result.stdout + result.stderr).strip()}')
 
     # --- detectors --------------------------------------------------------------
@@ -468,6 +563,8 @@ class GazeboSurveillance(SurveillanceWorld):
                 path = Path(self.record_path(i))
                 path.unlink(missing_ok=True)
                 extra = ['--record', str(path)]
+            if self.options.truth_log:  # estimates against Gazebo's truth (truth_log.py)
+                extra += ['--truth-log', str(Path(self.options.truth_log) / f'drone_{i}.jsonl')]
             if self.swarm_config.detect.body_mask:  # ignore its own arms, legs, propellers
                 extra.append('--body-mask')
             self.detect_procs.append(subprocess.Popen(
@@ -529,6 +626,7 @@ class GazeboSurveillance(SurveillanceWorld):
                 f'No data from PX4 for drones {self.defenders.not_connected()}. Start them with '
                 '`./mount-backend.sh spawn` (SWARM_CONFIG = scenarios/surveillance.yaml)') from None
         wait_until(self.defenders.ready, CONNECT_TIMEOUT_S, "the defenders' pre-flight checks")
+        self.check_homes()
         self.log.info(f'Taking off: defenders {list(self.ids)} to {s.altitude} m')
         self.defenders.takeoff(s.altitude)
         wait_until(self.defenders.all_reached, SETUP_TIMEOUT_S, f'{s.altitude} m')
@@ -539,22 +637,30 @@ class GazeboSurveillance(SurveillanceWorld):
         for i, p in self.patrols.items():
             self.log.info(f'Drone {i} to its slot at {p.patrol.slot_angle:+.0f} deg on the arc')
             p.patrol.start()
-        # No waiting for the patrol here: the first run places its hostile(s) while the
-        # defenders fly out to their slots, and fly()/fly_many() release only once every
-        # defender is on patrol (wait_patrol). Saves the slot flight, ~35 s at 0.37x.
-        self.log.info('Defenders on their way to their slots; the first hostile is placed meanwhile')
+        self.wait_patrol()
+        self.log.info('All defenders on patrol')
+        self.crash_watch.watch(self.ids)  # from now on they should be flying
+
+    def stop_for_restart(self) -> None:
+        """Stop the flight, the patrols and the detectors, and leave the drones as they
+        are: the launcher restarts Gazebo and every PX4 (common.RestartGazebo)."""
+        self.crash_watch.stop()
+        self.stop_flights()
+        for p in self.patrols.values():
+            p.patrol.stop()
+        self.stop_detectors()
 
     def stop_and_land(self) -> None:
-        if self.flight is not None:
-            self.flight.stop()
-            self.flight = None
+        self.crash_watch.stop()  # landing is not a crash
+        self.stop_flights()
         for p in self.patrols.values():
             p.patrol.stop()
         try:
             self.remove_hostile()
         finally:
             self.stop_detectors()
-        armed = [p for p in self.patrols.values() if p.drone.armed]
+        crashed = self.crashed()  # never get back to a slot: not waited for
+        armed = [p for p in self.patrols.values() if p.drone.armed and p.drone.id not in crashed]
         if armed:
             try:
                 self.log.info('Defenders back to their slots')
@@ -569,20 +675,27 @@ class GazeboSurveillance(SurveillanceWorld):
             self.log.info('Landing')
             self.defenders.land([p.drone.id for p in armed])
             # Wall clock: from 20 m at PX4's landing speed, minutes when Gazebo runs slowly.
-            wait_until(self.defenders.all_landed, max(LAND_TIMEOUT_S, SETUP_TIMEOUT_S),
-                       'the defenders to land and disarm')
+            # Only the ones told to land: a crashed defender (upside down) never disarms.
+            wait_until(lambda: not any(p.drone.armed for p in armed),
+                       max(LAND_TIMEOUT_S, SETUP_TIMEOUT_S), 'the defenders to land and disarm')
             self.log.info('Landed')
-        # The hostile drones back where the config (and mount-backend.sh) expects them.
-        for h in self._h.values():
-            hx, hy, _ = self.swarm_config.drone(h.id).spawn_ned
-            self.log.info(f'Starting drone {h.id} again at its spawn point')
-            self.stop_hostile_px4(h.id)
+        # Respawned defenders back where the config expects them (restart_defender_at).
+        for i in sorted(self._away_from_spawn):
             try:
-                self.set_hostile_down(hy, hx, hostile_id=h.id)
+                self.restart_at_spawn(i)
+            except (RuntimeError, TimeoutError) as e:
+                self.log.warning(f'{e} (the next scenario restarts it at its spawn point)')
+        # The hostile drones back where the config (and mount-backend.sh) expects them.
+        for h in self.hostile_ids:
+            hx, hy, _ = self.swarm_config.drone(h).spawn_ned
+            self.log.info(f'Starting drone {h} again at its spawn point')
+            self.stop_hostile_px4(h)
+            try:
+                self.set_hostile_down(h, hy, hx)
             except (RuntimeError, TimeoutError) as e:
                 self.log.warning(str(e))
-            h.drone.reset((hx, hy, 0.0))
-            h.px4.start(h.name)
+            self.hostiles[h].reset((hx, hy, 0.0))
+            self.hostile_px4[h].start_linked(self.names[h], self.log)
 
 
 def ros_world(name: str, swarm_config, options):

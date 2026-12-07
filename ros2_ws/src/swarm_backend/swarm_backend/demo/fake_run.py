@@ -2,7 +2,7 @@
 
     python3 -m swarm_backend.demo.fake_run DIR [--takes N] [--no-videos]
 
-Three defenders on the arc (x500_gimbal_1..3), one hostile (x500_4), one bird. Per take, as
+Three defenders on the arc (x500_gimbal_1..3), one hostile (x500_hostile_4), one bird. Per take, as
 gazebo_surveillance.py does it: the hostile is put on the ground at its start point (a jump
 of more than 100 m), arms, climbs straight up, hovers, then flies at the base at 4 m/s; the
 take's attacker sees it and intercepts; on a hit the hostile is moved to the graveyard and
@@ -39,7 +39,7 @@ MISS_OUT_S = 6.0      # a missed run ends (the hostile taken out) this long afte
 GRAVEYARD = (450.0, -450.0, 50.0)
 # hostiles=2: drone 5 flies in from the north-west with drone 4, drone 1 is sent at it
 START2 = (-200.0, 220.0, 50.0)
-GRAVEYARD2 = (450.0, -430.0, 50.0)   # gazebo_surveillance: drone 5's spot, 20 m from drone 4's
+GRAVEYARD2 = (435.0, -450.0, 50.0)   # gazebo_surveillance: drone 5's spot, GRAVEYARD_SPACING_M west of drone 4's
 ATTACKER2 = 1
 SEE2_AFTER = 2.0                      # drone 1 sees it this long after the first sighting
 HIT2_AFTER = 5.0                      # ...and hits it this long after its own sighting
@@ -169,9 +169,9 @@ def make_run(folder: Path, *, takes: int = 1, hit: list[bool] | None = None,
         for j in range(n + 1):
             sim = round(T0 + j / POSE_HZ, 3)
             poses = {f'x500_gimbal_{i}': [*defender(i, sim), 0, 0, 0, 1] for i in SLOTS}
-            poses['x500_4'] = [*hostile(sim), 0, 0, 0, 1]
+            poses['x500_hostile_4'] = [*hostile(sim), 0, 0, 0, 1]
             if two:
-                poses['x500_5'] = [*hostile2(sim), 0, 0, 0, 1]
+                poses['x500_hostile_5'] = [*hostile2(sim), 0, 0, 0, 1]
             poses['bird_1'] = [*bird(sim), 0, 0, 0, 1]
             if birds_late and sim >= plan[0]['release']:  # spawned with the release (--birds)
                 poses['bird_7'] = [60.0, 120.0 - 2.0 * (sim - plan[0]['release']), 35.0, 0, 0, 0, 1]
@@ -265,9 +265,9 @@ def make_run(folder: Path, *, takes: int = 1, hit: list[bool] | None = None,
                                                 'up': 5 * (hu - du) / n},
                                    'range_m': round(n, 1)}
                 drones.append(v)
-            drones.append(view('x500_4', 4, hostile(sim), sim, True))
+            drones.append(view('x500_hostile_4', 4, hostile(sim), sim, True))
             if two:
-                drones.append(view('x500_5', 5, hostile2(sim), sim, True))
+                drones.append(view('x500_hostile_5', 5, hostile2(sim), sim, True))
             new = []
             while k < len(events) and events[k]['_sim'] <= sim + 1e-9:
                 new.append({x: y for x, y in events[k].items() if x != '_sim'})

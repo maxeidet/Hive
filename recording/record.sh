@@ -13,6 +13,8 @@
 #   --name NAME          run folder data/recordings/NAME (default: the date and time)
 #   --screen             also film the operator UI: opens this computer's browser in kiosk
 #                        mode on http://localhost:8090 on the leftmost monitor, films that one
+#   --world WORLD        the Gazebo world (start-stellar.sh -w; default hive_base), e.g.
+#                        hive_forest. Not with --reuse-sim (the kept sim has its world)
 #   --watch              show Gazebo's window (default headless). Slow: the cameras then
 #                        render without the GPU (0.17x against 0.67x on 24 Nov)
 #   --cameras A,B        live camera angles (default attacker_watch: the chase camera; add
@@ -42,11 +44,12 @@ CONTAINER="px4-gazebo-vnc"
 CONFIG="${SWARM_CONFIG:-$PKG/scenarios/surveillance.yaml}"
 
 NAME="$(date +%Y%m%d-%H%M%S)"
-SCREEN=0; WATCH=0; YOLO=1; CAMERAS="attacker_watch"; EXPORT=""; KEEP_SIM=0; KEEP_NEXT=0; DRY=0; REUSE=0; PAIR=""
+WORLD=""; SCREEN=0; WATCH=0; YOLO=1; CAMERAS="attacker_watch"; EXPORT=""; KEEP_SIM=0; KEEP_NEXT=0; DRY=0; REUSE=0; PAIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
     --screen) SCREEN=1; shift ;;
+    --world) WORLD="$2"; shift 2 ;;
     --watch) WATCH=1; shift ;;
     --cameras) CAMERAS="$2"; shift 2 ;;
     --no-cameras) CAMERAS=""; shift ;;
@@ -61,6 +64,10 @@ while [ $# -gt 0 ]; do
     *) break ;;
   esac
 done
+if [ -n "$WORLD" ] && [ "$REUSE" = 1 ]; then
+  echo "--world does not apply with --reuse-sim: the kept sim runs the world it was started with."
+  exit 1
+fi
 if [ $# -eq 0 ]; then
   echo "Which scenario? recording/record.sh [OPTIONS] SCENARIO [ARGS] (see --help)"
   exit 1
@@ -261,12 +268,13 @@ else
   STARTED+=(session)
   SIM="RECORD_RUN=$NAME docker/start-stellar.sh --record"
   [ "$WATCH" = 0 ] && SIM="$SIM --headless"
+  [ -n "$WORLD" ] && SIM="$SIM -w $WORLD"
   start_part sim "$SIM"
   wait_log sim 'Recording this run to' 600
   wait_cmd sim "drone 0 connected to ROS" 600 dds_connected
 fi
 
-OPTIONS="{\"screen\": $SCREEN, \"watch\": $WATCH, \"yolo\": $YOLO, \"cameras\": \"$CAMERAS\", \"pair\": \"$PAIR\"}"
+OPTIONS="{\"world\": \"${WORLD:-hive_base}\", \"screen\": $SCREEN, \"watch\": $WATCH, \"yolo\": $YOLO, \"cameras\": \"$CAMERAS\", \"pair\": \"$PAIR\"}"
 RUNINFO="docker exec -w $PKG $CONTAINER python3 -m swarm_backend.demo.runinfo write /workspace/$RUN --config $CONFIG --options '$OPTIONS' -- $SCENARIO"
 if [ "$DRY" = 1 ]; then echo "START runinfo: $RUNINFO"
 else

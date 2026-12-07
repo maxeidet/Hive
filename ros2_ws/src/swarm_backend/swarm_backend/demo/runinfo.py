@@ -46,7 +46,7 @@ def gazebo_name(config: dict, drone_id: int) -> str:
 
 def roles(config: dict) -> tuple[list[str], list[str]]:
     """(defenders, hostiles) as Gazebo names. Surveillance: surveillance.drone_ids and
-    attack.target_id (and second_target_id); scenario 2: scenario2.defender_id and scenario2.hostile_ids."""
+    attack.target_ids (or attack.target_id alone); scenario 2: scenario2.defender_id and scenario2.hostile_ids."""
     s2 = config.get('scenario2') or {}
     if s2.get('hostile_ids'):
         defender_ids = [s2.get('defender_id', (config.get('attack') or {}).get('attacker_id'))]
@@ -54,7 +54,7 @@ def roles(config: dict) -> tuple[list[str], list[str]]:
     else:
         defender_ids = list((config.get('surveillance') or {}).get('drone_ids', []))
         attack = config.get('attack') or {}
-        hostile_ids = [attack.get('target_id'), attack.get('second_target_id')]
+        hostile_ids = list(attack.get('target_ids') or [attack.get('target_id')])
     return ([gazebo_name(config, i) for i in defender_ids if i is not None],
             [gazebo_name(config, i) for i in hostile_ids if i is not None])
 

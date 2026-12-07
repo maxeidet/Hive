@@ -10,7 +10,7 @@ S2 = PKG / 'scenarios' / 'scenario2.yaml'
 def test_roles_from_surveillance_yaml(tmp_path):
     info = write_run_info(tmp_path, SURV, ['scenarios/trial.sh', '1'], {})
     assert info['defenders'] == ['x500_gimbal_1', 'x500_gimbal_2', 'x500_gimbal_3']
-    assert info['hostiles'] == ['x500_4']
+    assert info['hostiles'] == ['x500_hostile_4']
 
 
 def test_roles_scenario2(tmp_path):
@@ -32,7 +32,7 @@ def test_round_trip(tmp_path):
     write_run_info(tmp_path, SURV, ['scenarios/trial.sh', '1'], {'screen': False})
     info = read_run_info(tmp_path)
     assert info.defenders == ['x500_gimbal_1', 'x500_gimbal_2', 'x500_gimbal_3']
-    assert info.hostiles == ['x500_4']
+    assert info.hostiles == ['x500_hostile_4']
     assert info.birds_prefix == 'bird_'
     assert info.options == {'screen': False}
     assert info.config['surveillance']['arc_radius'] == 150.0

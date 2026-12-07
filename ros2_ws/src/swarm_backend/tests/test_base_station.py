@@ -1,4 +1,4 @@
-from swarm_backend.intercept.base_station import BaseConfig, BaseStation, Mode, Order, Sighting
+from swarm_backend.swarm.base_station import BaseConfig, BaseStation, Mode, Order, Sighting
 
 NEAR, FAR = 400.0, 900.0  # inside / outside close_radius_m, both inside the leash
 
@@ -181,3 +181,13 @@ def test_a_drone_that_returns_is_told_its_sector_again_even_if_it_was_never_reca
     s = station()
     orders = s.on_returned(2, 5.0)
     assert 2 in [o.drone_id for o in orders if o.mode is Mode.PATROL]
+
+
+def test_on_the_full_circle_a_drone_going_off_only_widens_its_two_neighbours():
+    s = BaseStation(range(1, 13), BaseConfig(arc_deg=360.0))
+    start = {o.drone_id: o.sector for o in s.tick(0.0)}
+    assert start[1] == (-180.0, -150.0) and start[12] == (150.0, 180.0)
+    orders = s.on_sightings([see(5)], 1.0)  # drone 5 sits at -45 deg
+    assert engage_orders(orders) == [Order(5, Mode.ENGAGE, 'A')]
+    patrol = {o.drone_id: o.sector for o in orders if o.mode is Mode.PATROL}
+    assert patrol == {4: (-90.0, -45.0), 6: (-45.0, 0.0)}  # only these two were told anew

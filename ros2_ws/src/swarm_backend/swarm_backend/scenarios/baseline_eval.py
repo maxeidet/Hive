@@ -7,13 +7,13 @@ The three gimbal defenders patrol the surveillance arc, the base station decides
 defender runs its detector (in Gazebo the real camera detector, detect/live.py, started
 here; with --sim the fake one with the real one's errors) and the real pure pursuit
 (intercept/attack.py, through the patrol). The only truth used is for scoring. The
-scenarios and metrics are the evaluation harness's (intercept/scenario.py + metrics.py,
-detect/scenario.py + metrics.py), placed on the arc by intercept/arc_eval.py:
+scenarios and metrics are the evaluation harness's (evaluation/scenario.py + metrics.py,
+detect/scenario.py + metrics.py), placed on the arc by evaluation/arc_eval.py:
 
   intercept  aspect x speed x seed (default: intercept.eval_aspects x eval_speeds x seeds
              0..eval_runs-1 = 4 x 5 x 30). The hostile drone (attack.target_id, drone 4)
              flies its seeded straight track at its seeded altitude toward the base; the
-             base station sends a defender. Scored with intercept.metrics.score_run: hit,
+             base station sends a defender. Scored with evaluation.metrics.score_run: hit,
              success (hit outside goal_radius), time to hit, lock-on, distance to base at
              hit, closest to base, closest miss, outcome. The interceptor scored is the
              defender that hit, else the first one sent, else the one the scenario was
@@ -30,6 +30,15 @@ detect/scenario.py + metrics.py), placed on the arc by intercept/arc_eval.py:
              drones, first detection range, warning distance and time, detection
              probability vs range, background false alarms per image.
   summary    print the report's tables from the saved runs (no Gazebo needed).
+
+--hostiles N (intercept only) flies waves instead: the scaled scenario's N hostile drones
+(scenarios/scaled.yaml, the default config then: six defenders on a half circle) at
+once from seeded random bearings anywhere on the arc (arc_eval.make_wave), straight
+at the base; --stagger S sends hostile k off k x S seconds after the first. Every
+hostile is scored on its own as above (one line each in intercept.jsonl, with
+hostile_index and the wave's seed), and the run as a whole: base_defended when every
+hostile was hit outside the goal radius. Speeds, seeds and altitudes are as above;
+--aspects and --sector do not apply. Saved to data/scaled_eval/ by default.
 
 --setup picks the detector, tracker and attack: yolo-bytetrack-mpc (the default on this
 branch: YOLO, ByteTrack locked on one target, the MPC intercept instead of pure pursuit)
@@ -69,14 +78,16 @@ from swarm_backend.detect.camera import GIMBAL_HFOV
 from swarm_backend.detect.metrics import DetectRunMetrics
 from swarm_backend.detect.metrics import score_run as score_detect
 from swarm_backend.detect.metrics import summarize as summarize_detect
-from swarm_backend.intercept import arc_eval
-from swarm_backend.intercept.metrics import Outcome, RunMetrics, score_run, summarize
-from swarm_backend.intercept.paths import INBOUND_PATHS, inbound
+from swarm_backend.evaluation import arc_eval
+from swarm_backend.evaluation.metrics import Outcome, RunMetrics, score_run, summarize
+from swarm_backend.evaluation.paths import INBOUND_PATHS, inbound
 from swarm_backend.scenarios import common
 from swarm_backend.scenarios.surveillance import Leg, Options, SurveillanceWorld
 
 DEFAULT_OUT = common.REPO / 'data' / 'baseline_eval'
 DEFAULT_SIM_OUT = common.REPO / 'data' / 'baseline_eval_sim'
+DEFAULT_WAVE_OUT = common.REPO / 'data' / 'scaled_eval'
+DEFAULT_WAVE_SIM_OUT = common.REPO / 'data' / 'scaled_eval_sim'
 DEFAULT_DETECT_RATE = 20.0
 
 
@@ -134,9 +145,6 @@ def summary_text(out: Path, config, where: str = 'Baseline on the arc',
         parts.append(summarize_detect(detect, config_arc,
                                       f'{where}: detector, patrol sweep, '
                                       f'{config.surveillance.arc_radius:.0f} m arc'))
-    two = load_runs(out / 'intercept_2.jsonl')
-    if two:
-        parts.append(two_summary(two))
     return '\n\n'.join(parts) if parts else f'No saved runs in {out}'
 
 
@@ -144,6 +152,14 @@ def _intercept_extras(results, rows) -> str:
     sent = sum(1 for r in rows if r.get('engaged_by') is not None)
     lines = [f'  {len(results)} runs; a defender was sent in {sent}; outcomes: '
              + ', '.join(f'{o.value} {sum(r.outcome == o for r in results)}' for o in Outcome)]
+    waves = {}
+    for r in rows:
+        if r.get('hostiles') is not None:
+            waves[wave_key(r)] = r['base_defended']
+    if waves:
+        lines.append(f'  {len(waves)} waves (each hostile is one run above); base defended '
+                     f'(every hostile hit outside the goal radius) in '
+                     f'{sum(waves.values())}/{len(waves)}')
     if any('detect_distance' in r for r in rows):
         lines += ['', f'  {"altitude":>8} {"runs":>4} {"hits":>4} {"detected":>8} '
                       f'{"detect 3-D [m]":>14} {"horizontal":>10} {"height":>7}',
@@ -207,6 +223,7 @@ def run_intercept(world: SurveillanceWorld, config, scenario, designated: int,
         'designated': world.ids[designated], 'scored_defender': scored,
         'engaged_by': engaged, 'killer': flight.killer,
         'images': sum(map(len, flight.records.values())),
+        'crashes': flight.crashes,  # respawned before the next run (surveillance.py)
         'hostile_altitude': -scenario.target_start[2],
         **detection_fields(first, world.ids)}
 
@@ -220,6 +237,54 @@ def detection_fields(first, ids) -> dict:
             'detect_distance': round(first.distance, 2),
             'detect_horizontal': round(first.horizontal, 2),
             'detect_height': round(first.height, 2)}
+
+
+def wave_key(row: dict) -> tuple:
+    """What identifies a wave among the saved lines (one per hostile)."""
+    return (row['speed'], row['seed'], round(row.get('hostile_altitude', -1.0), 1),
+            row['hostiles'], row.get('stagger', 0.0), row.get('path', 'straight'))
+
+
+def run_wave(world: SurveillanceWorld, config, wave: list, way=None) -> list[tuple]:
+    """One wave (arc_eval.make_wave): every hostile drone flies at once (after its delay).
+    Returns (metrics, extra) for each hostile, in order. Each hostile is scored on its own
+    (arc_eval.for_hostile) against the defender that hit it, else the one sent that came
+    closest to it, else the one whose sector it started in."""
+    legs = []
+    for k, w in enumerate(wave):
+        start, goal = w.scenario.target_start, w.scenario.target_goal
+        points = [start, goal] if way is None else way(start, goal)
+        legs.append(Leg(world.hostile_ids[k], tuple(tuple(p) for p in points),
+                        w.scenario.speed, w.delay))
+    flight = world.fly_wave(legs, timeout=config.intercept.eval_timeout)
+    sent = {d for _, d in flight.engagements}
+    out = []
+    for k, (w, leg) in enumerate(zip(wave, legs)):
+        r = flight.hostiles[leg.hostile_id]
+        engaged = min(sent, key=lambda d: r.judges[d].closest) if sent else None
+        scored = r.killer or engaged or world.ids[w.designated]
+        t_end = r.t_done if r.t_done is not None else flight.t_end
+        truth = arc_eval.for_hostile(flight.truth, leg.hostile_id)
+        samples = arc_eval.intercept_samples(
+            truth, flight.records, flight.statuses, world.index[scored], flight.t0, t_end,
+            GIMBAL_HFOV, config.detect.target_size, config.detect.match_radius_px)
+        if len(samples) < 2:
+            raise RuntimeError(f'Too few samples recorded for hostile {leg.hostile_id} '
+                               '(is Gazebo publishing poses?)')
+        first = arc_eval.first_detection(
+            truth, flight.records, flight.t0, t_end, GIMBAL_HFOV, config.detect.target_size,
+            config.detect.match_radius_px)
+        out.append((score_run(samples, w.scenario, config.intercept), {
+            'hostile_index': k, 'hostile_id': leg.hostile_id, 'launch_delay': w.delay,
+            'start_bearing_deg': round(w.bearing_deg, 2),
+            'designated': world.ids[w.designated], 'scored_defender': scored,
+            'engaged_by': engaged, 'killer': r.killer,
+            'hostile_altitude': -w.scenario.target_start[2],
+            **detection_fields(first, world.ids)}))
+    defended = all(m.success for m, _ in out)
+    shared = {'base_defended': defended, 'crashes': flight.crashes,
+              'images': sum(map(len, flight.records.values()))}
+    return [(m, {**extra, **shared}) for m, extra in out]
 
 
 def run_detect(world: SurveillanceWorld, config, scenario, way=None) -> tuple:
@@ -236,10 +301,25 @@ def run_detect(world: SurveillanceWorld, config, scenario, way=None) -> tuple:
                                     flight.t_end, GIMBAL_HFOV)
     return score_detect(frames, scenario, config.detect), {
         'engaged_by': None if flight.engaged is None else flight.engaged[1],
-        'killer': flight.killer, 'images': sum(map(len, flight.records.values()))}
+        'killer': flight.killer, 'images': sum(map(len, flight.records.values())),
+        'crashes': flight.crashes}
 
 
 def jobs(args, config, out_file: Path) -> list:
+    if args.hostiles is not None:
+        speeds = args.speeds or config.intercept.eval_speeds
+        seeds = args.seeds if args.seeds is not None else range(config.intercept.eval_runs)
+        altitudes = hostile_altitudes(args, config) or [None]
+        todo = [arc_eval.make_wave(s, args.hostiles, v, config.intercept, config.surveillance,
+                                   altitude=h, stagger=args.stagger)
+                for h in altitudes for v in speeds for s in seeds]
+        done = {wave_key(r) for r in load_runs(out_file) if r.get('hostiles') is not None}
+
+        def key(wave):
+            sc = wave[0].scenario
+            return (sc.speed, sc.seed, round(-sc.target_start[2], 1), args.hostiles,
+                    args.stagger, args.path)
+        return [w for w in todo if args.rerun or key(w) not in done]
     if args.mode == 'intercept':
         aspects = args.aspects or config.intercept.eval_aspects
         speeds = args.speeds or config.intercept.eval_speeds
@@ -262,70 +342,6 @@ def jobs(args, config, out_file: Path) -> list:
     done = {r['seed'] for r in load_runs(out_file) if r.get('path', 'straight') == args.path}
     return [arc_eval.make_detect_scenario(s, config.detect, config.surveillance)
             for s in seeds if args.rerun or s not in done]
-
-
-def jobs_two(args, config, out_file: Path) -> list:
-    """--hostiles 2: per aspect, speed and seed, a pair of scenarios: the first hostile in
-    the leftmost defender's sector, the second in the rightmost's (arc_eval.sector_bearing_deg,
-    the same seed)."""
-    aspects = args.aspects or config.intercept.eval_aspects
-    speeds = args.speeds or config.intercept.eval_speeds
-    seeds = args.seeds if args.seeds is not None else range(config.intercept.eval_runs)
-    altitudes = hostile_altitudes(args, config) or [None]
-    last = len(config.surveillance.drone_ids) - 1
-    done = {(r['aspect_deg'], r['speed'], r['seed']) for r in load_runs(out_file)
-            if r.get('path', 'straight') == args.path}
-    todo = []
-    for h in altitudes:
-        for a in aspects:
-            for v in speeds:
-                for s in seeds:
-                    if not args.rerun and (a, v, s) in done:
-                        continue
-                    pair = [arc_eval.make_intercept_scenario(a, v, s, config.intercept,
-                                                             config.surveillance, altitude=h,
-                                                             sector=k)[0] for k in (0, last)]
-                    todo.append(pair)
-    return todo
-
-
-def _bearing(scenario, config) -> float:
-    bx, by, _ = scenario.base
-    sx, sy, _ = scenario.target_start
-    return round(math.degrees(math.atan2(sy - by, sx - bx))
-                 - config.surveillance.threat_heading_deg, 2)
-
-
-def run_two(world: SurveillanceWorld, config, pair, way=None) -> dict:
-    """One run with two hostiles at once: the results row's own fields."""
-    legs = [Leg(hid, sc.target_start, sc.target_goal, sc.speed,
-                path=None if way is None else way(sc.target_start, sc.target_goal))
-            for hid, sc in zip(world.hostile_ids, pair)]
-    flight = world.fly_many(legs, timeout=config.intercept.eval_timeout)
-    hostiles = [{'id': r.hostile_id, 'hit': r.killer is not None, 'killer': r.killer,
-                 'hit_time_s': None if r.hit_time is None else round(r.hit_time, 2),
-                 'closest_m': round(r.closest, 2), 'start_bearing_deg': _bearing(sc, config)}
-                for r, sc in zip(flight.results, pair)]
-    hits = sum(h['hit'] for h in hostiles)
-    return {'aspect_deg': pair[0].aspect_deg, 'speed': pair[0].speed, 'seed': pair[0].seed,
-            'hostile_altitude': -pair[0].target_start[2], 'hostiles': hostiles,
-            'outcome': f'hits {hits}/{len(hostiles)}'}
-
-
-def two_summary(rows: list[dict]) -> str:
-    """--hostiles 2 runs: one line each, and how many hostiles were hit."""
-    lines, hit, total = ['Two hostiles at once:'], 0, 0
-    for r in rows:
-        hs = r['hostiles']
-        hit += sum(h['hit'] for h in hs)
-        total += len(hs)
-        killers = [h['killer'] for h in hs if h['hit']]
-        times = ' / '.join(f"{h['hit_time_s']:.1f} s" if h['hit'] else 'missed' for h in hs)
-        lines.append(f"  seed {r['seed']}: {r['outcome']}"
-                     + (f", drones {' and '.join(map(str, killers))}" if killers else '')
-                     + f', {times}')
-    lines.append(f'  hostiles hit {hit}/{total}')
-    return '\n'.join(lines)
 
 
 def hostile_altitudes(args, config) -> list[float] | None:
@@ -370,7 +386,27 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument('--sector', type=int, default=None, metavar='DRONE_ID',
                    help='intercept: start the hostile at a seeded random bearing inside this '
                         'defender\'s sector (2: the middle 30 degrees), straight at the base')
+    p.add_argument('--hostiles', type=int, default=None, metavar='N',
+                   help='intercept: fly waves of N hostile drones at once from random bearings '
+                        'on the arc (the scaled scenario; default config '
+                        'scenarios/scaled.yaml)')
+    p.add_argument('--stagger', type=float, default=0.0, metavar='S',
+                   help='with --hostiles: hostile k sets off k x S seconds after the first '
+                        '(default 0: all at once)')
     p.add_argument('--rerun', action='store_true', help='fly runs that are already saved')
+    p.add_argument('--restart-on-crash', action='store_true',
+                   help='Gazebo: a crashed defender is not respawned; the scenario ends with '
+                        f'exit code {common.EXIT_RESTART} after the run is saved, for '
+                        'baseline_eval.sh to restart Gazebo and go on (it passes this)')
+    p.add_argument('--one-run', action='store_true',
+                   help=f'Gazebo: end with exit code {common.EXIT_RESTART} after every run '
+                        'while runs are left, so Gazebo is restarted between runs '
+                        '(baseline_eval.sh --restart-each-run)')
+    p.add_argument('--truth-log', action='store_true',
+                   help='Gazebo: every real detector logs its distance, direction, own position '
+                        "and friendly check against Gazebo's truth, one line per image, in "
+                        '<out>/truth/drone_<id>.jsonl (summary: python3 -m '
+                        'swarm_backend.detect.truth_log FILE)')
     p.add_argument('--detect-rate', type=float, default=DEFAULT_DETECT_RATE,
                    help='images per second for each detector')
     p.add_argument('--path', choices=INBOUND_PATHS, default='straight',
@@ -381,9 +417,6 @@ def parser() -> argparse.ArgumentParser:
                    help='weave/zigzag: metres to either side of the straight line')
     p.add_argument('--path-wavelength', type=float, default=60.0,
                    help='weave/zigzag: metres along the line for one full swing')
-    p.add_argument('--hostiles', type=int, choices=(1, 2), default=1,
-                   help='2: two hostiles at once, from the outer defenders\' sectors (needs '
-                        'scenarios/surveillance2.yaml); results in intercept_2.jsonl')
     p.add_argument('--birds', type=int, default=0, metavar='N',
                    help='N birds fly in around the hostile each run (Gazebo only: the fast '
                         'simulation has no camera images); saves to its own default folder')
@@ -399,19 +432,33 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    p = parser()
+    args = p.parse_args(argv)
+    if args.sim and (args.one_run or args.restart_on_crash):
+        p.error('--one-run and --restart-on-crash are for Gazebo, not --sim')
+    wave = args.hostiles is not None
+    if wave:
+        if args.mode == 'detect':
+            p.error('--hostiles is for intercept (and summary), not detect')
+        if args.hostiles < 1:
+            p.error('--hostiles must be at least 1')
+        if args.sector is not None or args.aspects:
+            p.error('--sector and --aspects do not apply to --hostiles (every hostile flies '
+                    'straight at the base from a random bearing)')
+    if args.stagger < 0 or (args.stagger and not wave):
+        p.error('--stagger is seconds >= 0, with --hostiles')
     common.resolve_setup(args)
     tag = common.setup_tag(args, real_detector=not args.sim)
     if args.out is None:
         # never mixed with the report's runs: another setup or path gets its own folder
-        args.out = common.with_tag(DEFAULT_SIM_OUT if args.sim else DEFAULT_OUT, tag)
+        default = ((DEFAULT_WAVE_SIM_OUT if args.sim else DEFAULT_WAVE_OUT) if wave else
+                   (DEFAULT_SIM_OUT if args.sim else DEFAULT_OUT))
+        args.out = common.with_tag(default, tag)
         if args.path != 'straight':
             args.out = args.out.with_name(f'{args.out.name}_{args.path}')
         if args.birds > 0:
             args.out = args.out.with_name(f'{args.out.name}_birds')
-        if args.hostiles == 2:
-            args.out = args.out.with_name(f'{args.out.name}_2hostiles')
-    where = ((tag or 'Baseline') + ' on the arc' + (' (fast simulation)' if args.sim else ''))
+    where = (tag or 'Baseline') + ' on the arc' + (' (fast simulation)' if args.sim else '')
     attack = 'MPC' if args.guidance == 'mpc' else 'pure pursuit'
     way = None
     if args.path != 'straight':
@@ -420,32 +467,45 @@ def main(argv: list[str] | None = None) -> int:
 
         def way(start, goal):
             return inbound(start, goal, args.path, args.path_amplitude, args.path_wavelength)
-    config = load_config(common.config_path(args.config, common.SURVEILLANCE_CONFIG))
+    config = load_config(common.config_path(
+        args.config, common.SCALED_CONFIG if wave else common.SURVEILLANCE_CONFIG))
+    if wave:  # the scaled scenario's ring: a half circle in scaled.yaml
+        arc = config.surveillance.arc_deg
+        shape = ('whole circle' if arc >= 360 else 'half circle' if arc == 180
+                 else f'{arc:g} degree arc')
+        where = where.replace(' on the arc', f' on the {shape}', 1)
+    if wave and args.hostiles > len(config.hostile_ids):
+        p.error(f'--hostiles {args.hostiles}: the config has {len(config.hostile_ids)} hostile '
+                f'drones (attack.target_ids {list(config.hostile_ids)})')
 
     if args.mode == 'summary':
         print(summary_text(args.out, config, where, attack))
         return 0
 
-    if args.hostiles == 2 and args.mode == 'intercept' and config.attack.second_target_id is None:
-        raise SystemExit('--hostiles 2 needs a config with attack.second_target_id: '
-                         '--config scenarios/surveillance2.yaml (SWARM_CONFIG for trial.sh)')
-    two = args.hostiles == 2 and args.mode == 'intercept'
-    out_file = args.out / ('intercept_2.jsonl' if two else f'{args.mode}.jsonl')
-    todo = jobs_two(args, config, out_file) if two else jobs(args, config, out_file)
+    out_file = args.out / f'{args.mode}.jsonl'
+    todo = jobs(args, config, out_file)
     if not todo:
         print(f'Every requested run is already in {out_file} (--rerun flies them again).')
-        print(summary_text(args.out, config, where, attack))
+        text = summary_text(args.out, config, where, attack)
+        print(text)
+        (args.out / 'summary.txt').write_text(text + '\n')
         return 0
-    print(f'{len(todo)} {args.mode} runs to fly; results go to {out_file}', flush=True)
+    what = (f'waves of {args.hostiles} hostile drone{"s" if args.hostiles > 1 else ""}'
+            if wave else f'{args.mode} runs')
+    print(f'{len(todo)} {what} to fly; results go to {out_file}', flush=True)
 
     flown = eval_config(config, args.mode)
     options = Options(detector='real', hit_radius=config.intercept.hit_radius,
                       max_speed=config.intercept.interceptor_max_speed,
                       detect_rate=args.detect_rate, record=True,
+                      hostiles=args.hostiles or 1,
+                      truth_log=str(args.out / 'truth') if args.truth_log else None,
                       **common.setup_options(args))
     print(f'Setup: {options.setup}', flush=True)
 
     def runs(world):
+        world.restart_on_crash = args.restart_on_crash
+        world.restart_needed = False
         for k, job in enumerate(todo):
             if not world.alive():
                 world.log.error('No defenders left')
@@ -469,24 +529,27 @@ def main(argv: list[str] | None = None) -> int:
                 common_fields.update(path_amplitude=args.path_amplitude,
                                      path_wavelength=args.path_wavelength)
             if args.birds > 0:
-                seed = job[0].seed if args.mode == 'intercept' else job.seed
+                seed = job[0].scenario.seed if wave else (
+                    job[0].seed if args.mode == 'intercept' else job.seed)
                 world.birds = args.birds
                 world.bird_seed = seed if args.bird_seed is None else args.bird_seed
                 common_fields.update(birds=args.birds, bird_seed=world.bird_seed)
-            if two:
-                world.log.info(f'Run {k + 1}/{len(todo)}: two hostiles, seed {job[0].seed}, '
-                               f'bearings {_bearing(job[0], config):+.0f} and '
-                               f'{_bearing(job[1], config):+.0f} deg')
-                row = run_two(world, flown, job, way)
-                world.log.info(f"  {row['outcome']}: " + ', '.join(
-                    f"hostile {h['id']} " + (f"hit by drone {h['killer']}" if h['hit'] else
-                                             f"missed, closest {h['closest_m']:.1f} m")
-                    for h in row['hostiles']))
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(out_file, 'a') as f:
-                    f.write(json.dumps({**row, **common_fields}) + '\n')
-                continue
-            if args.mode == 'intercept':
+            if wave:
+                common_fields.update(hostiles=args.hostiles, stagger=args.stagger)
+                sc = job[0].scenario
+                world.log.info(f'Wave {k + 1}/{len(todo)}: {args.hostiles} hostiles at '
+                               f'{sc.speed} m/s, seed {sc.seed}, altitude '
+                               f'{-sc.target_start[2]:.0f} m, from '
+                               + ', '.join(f'{w.bearing_deg:+.0f}' for w in job) + ' deg'
+                               + (f', {args.stagger:g} s apart' if args.stagger else ''))
+                results = run_wave(world, flown, job, way)
+                for metrics, extra in results:
+                    world.log.info(f'  hostile {extra["hostile_id"]}: {metrics.outcome.value}, '
+                                   f'closest {metrics.closest_miss:.1f} m')
+                    save_run(out_file, metrics, {**extra, **common_fields})
+                world.log.info('  base defended' if results[0][1]['base_defended']
+                               else '  base NOT defended')
+            elif args.mode == 'intercept':
                 scenario, designated = job
                 world.log.info(f'Run {k + 1}/{len(todo)}: aspect {scenario.aspect_deg:.0f} deg, '
                                f'{scenario.speed} m/s, seed {scenario.seed}, around drone '
@@ -505,9 +568,22 @@ def main(argv: list[str] | None = None) -> int:
                 metrics, extra = run_detect(world, flown, scenario, way)
                 world.log.info('  missed' if metrics.missed else
                                f'  detected at {metrics.first_detection_range:.0f} m')
-            save_run(out_file, metrics, {**extra, **common_fields})
+            if not wave:
+                save_run(out_file, metrics, {**extra, **common_fields})
+            # Also after the last run: a crashed drone would otherwise be left in the world
+            # for whatever runs next (another path of compare_paths.sh), and --one-run
+            # leaves a fresh world. The launcher then calls again, finds nothing left to
+            # fly and prints the summary.
+            left = len(todo) - k - 1
+            if world.restart_needed:
+                raise common.RestartGazebo(f'a defender crashed; {left} runs left')
+            if args.one_run:
+                raise common.RestartGazebo(f'one run per Gazebo start; {left} runs left')
 
     code, _ = common.run_surveillance('baseline_eval', flown, options, args, runs)
+    if code == common.EXIT_RESTART:
+        print('Restarting Gazebo, then the next run (saved runs are skipped).', flush=True)
+        return code
     text = summary_text(args.out, config, where, attack)
     print(text, flush=True)
     args.out.mkdir(parents=True, exist_ok=True)

@@ -116,7 +116,7 @@ def test_every_configured_live_angle_works(tmp_path):
     cfg = json.loads((Path(__file__).resolve().parents[4] / 'recording' / 'recording_config.json').read_text())
     t = Tracker(tuple(cfg['graveyard_enu']))
     t.update(poses(x500_gimbal_1=(-75.0, 130.0, 40.0), x500_gimbal_2=(0.0, 150.0, 40.0),
-                   x500_gimbal_3=(75.0, 130.0, 40.0), x500_4=(60.0, 260.0, 40.0)))
+                   x500_gimbal_3=(75.0, 130.0, 40.0), x500_hostile_4=(60.0, 260.0, 40.0)))
     for name, spec in cfg['replay_angles'].items():
         d = Director(name, spec, cfg['defenders'], cfg['hostile'], cfg['live_camera']['smooth_s'])
         assert d.step(t, 0.0, 0.0) is not None, name

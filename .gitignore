@@ -261,3 +261,23 @@ training/runs/
 *.pt
 # Test run output (hive-vault/Testing.md)
 runs/
+
+# 3D mapping: DAEP (LiU's exploration planner) is in the repo with its owner's OK. Emil's
+# setup notes for the lab's TurtleBot hold passwords and stay out.
+ros2_ws/src/daep/README_emil.md
+ros2_ws/src/lrs_*/
+
+# DAEP run output (rpl_exploration writes ./data/*.csv in its working directory)
+ros2_ws/data/*
+
+# Saved maps (octomap_saver)
+*.ot
+*.bt
+
+# Course material with credentials, never commit
+README_emil.md
+
+# The saved map of the last run is kept in git (map, colours, coverage)
+!ros2_ws/data/map.bt
+!ros2_ws/data/map_colors.npz
+!ros2_ws/data/coverage.csv

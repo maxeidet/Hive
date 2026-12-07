@@ -1,4 +1,4 @@
-"""Planned birds flying in their own process (`python3 -m swarm_backend.birds fly`).
+"""Planned birds flying in their own process (`python3 -m swarm_backend.sim.birds fly`).
 
 Their own process on purpose: a gz-transport call in a scenario's process holds Python's
 interpreter lock while Gazebo answers and starves the setpoint stream, and PX4 leaves
@@ -21,11 +21,11 @@ class BirdFlight:
         return self._proc is not None and self._proc.poll() is None
 
     def start(self, plans: list, t0: float) -> None:
-        """Spawn `plans` (intercept/inbound.py BirdPlan) and fly them from sim time `t0`."""
+        """Spawn `plans` (evaluation/inbound.py BirdPlan) and fly them from sim time `t0`."""
         plan = {'world': self.world, 't0': t0,
                 'birds': [dataclasses.asdict(b) for b in plans]}
         self._proc = subprocess.Popen(
-            [sys.executable, '-m', 'swarm_backend.birds', 'fly'], stdin=subprocess.PIPE,
+            [sys.executable, '-m', 'swarm_backend.sim.birds', 'fly'], stdin=subprocess.PIPE,
             stdout=open(self.log_path, 'w'), stderr=subprocess.STDOUT, text=True)
         self._proc.stdin.write(json.dumps(plan))
         self._proc.stdin.close()

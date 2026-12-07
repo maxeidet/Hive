@@ -1,0 +1,47 @@
+# The scaled scenario (scenarios/scaled.yaml: six defenders on a half circle, hostile drone 7)
+# from two views: the operator UI and the intercepting drone's own camera (its YOLO view).
+# Record with:
+#   SWARM_CONFIG=/workspace/ros2_ws/src/swarm_backend/scenarios/scaled.yaml \
+#     recording/record.sh --screen --no-cameras --name scaled-1 scenarios/trial.sh 1 --hostiles 1
+# then: recording/video.sh final --story scaled --preview scaled-1  (then without --preview).
+# No chase or wide shot: the live cameras (recording_config.json) know only the 3-defender scene.
+title: Hive - six defenders on a half circle
+subtitle: TDDE19, group 3
+take: best                    # the first take that ended in a hit; or a take number
+end_card: results
+
+scenes:
+- caption: Six defenders take off and fly out to the half circle
+  from: takeoff - 2
+  to: takeoff + 20
+  layout: full
+  show: [ui]
+  speed: 4
+
+- caption: Patrol - the hostile approaches (8x speed)
+  from: takeoff + 20
+  to: first_sighting - 5
+  layout: full
+  show: [ui]
+  speed: 8
+
+- caption: Drone {attacker} detects the hostile and intercepts
+  from: first_sighting - 5
+  to: hit
+  layout: side
+  show: [ui, yolo]
+  insights: true
+
+- caption: The hit - drone {attacker}'s camera at half speed
+  from: hit - 2.5
+  to: hit + 0.2
+  layout: full
+  show: [yolo]
+  speed: 0.5
+  insights: [time_to_hit, closest]
+
+- caption: Drone {attacker} returns to its sector
+  from: hit
+  to: hit + 12
+  layout: side
+  show: [ui, yolo]

@@ -1,13 +1,14 @@
 """The surveillance world without Gazebo or ROS (see surveillance.py): the same
-PatrolAction, AttackAction and base station (intercept/dispatcher.py) as in Gazebo, on
+PatrolAction, AttackAction and base station (swarm/dispatcher.py) as in Gazebo, on
 SimDrones (fast_sim.py), with the fake detector (intercept/detection.py) on each
 defender's gimbal camera, all stepped on one simulated clock.
 
 What is simpler than in Gazebo: the drones fly like fast_sim.SimDrone (no PX4, no
 physics, no crashes), the gimbal and the nose turn at once, take-off is skipped (the
 defenders start at their patrol height), messages arrive at once and the detector only
-ever sees the hostile drone. The real camera detector needs images, so `detector: real`
-runs the fake one with the real one's errors (detection.REALISTIC) at its image rate.
+ever sees a hostile drone: with several, the one nearest its camera (as the real detector
+locked on one target). The real camera detector needs images, so `detector: real` runs
+the fake one with the real one's errors (detection.REALISTIC) at its image rate.
 """
 import math
 from dataclasses import replace
@@ -15,13 +16,13 @@ from dataclasses import replace
 from swarm_backend.detect.camera import CameraModel
 from swarm_backend.detect.frame import Body, Kind, aimed_camera, make_frame
 from swarm_backend.detect.scenario import HOSTILE_ID
-from swarm_backend.fast_sim import SimDrone
+from swarm_backend.sim.fast_sim import SimDrone
 from swarm_backend.intercept.attack import DetectionInbox
 from swarm_backend.intercept.detection import REALISTIC, FakeDetector
-from swarm_backend.intercept.dispatcher import Dispatcher
+from swarm_backend.swarm.dispatcher import Dispatcher
 from swarm_backend.intercept.mpc_attack import make_attack
-from swarm_backend.intercept.patrol import STALE_DETECTION_S, PatrolAction
-from swarm_backend.intercept.surveillance_msgs import EventMsg
+from swarm_backend.swarm.patrol import STALE_DETECTION_S, PatrolAction
+from swarm_backend.swarm.messages import EventMsg
 from swarm_backend.scenarios.surveillance import SurveillanceWorld
 
 STEP_S = 0.05  # 20 Hz: the detectors' image rate
@@ -87,31 +88,19 @@ class SimSurveillance(SurveillanceWorld):
             detector = FakeDetector(replace(a, seed=a.seed + i), self.camera)
             self.patrols[i] = SimDefender(drone, inbox, patrol, detector)
         self.station = Dispatcher(self.surv, lambda level, text: getattr(self.log, level)(text))
-        self._hostiles = {}
         for h in self.hostile_ids:
             drone = SimDrone(h, swarm_config.drone(h).spawn_ned)
             drone.connected = drone.preflight_ok = True
-            self._hostiles[h] = drone
-        self.hostile = self._hostiles[self.hostile_id]
-        self._present = {h: False for h in self.hostile_ids}
+            self.hostiles[h] = drone
+        self.hostile = self.hostiles[self.hostile_id]
+        self.present: set[int] = set()  # hostile drones in the air for a run
         self._records = {self.index[i]: [] for i in self.ids}
         self._next_status = 0.0
         self._next_tick = 0.0
 
-    @property
-    def hostile_present(self) -> bool:
-        return self._present[self.hostile_id]
-
-    @hostile_present.setter
-    def hostile_present(self, value: bool) -> None:
-        self._present[self.hostile_id] = value
-
-    def hostile_drone(self, hostile_id: int):
-        return self._hostiles[hostile_id]
-
     def _attack_maker(self, drone, inbox):
-        def make(guard):
-            return make_attack(self.options.guidance, drone, inbox, self.attack_config,
+        def make(guard, attack):
+            return make_attack(self.options.guidance, drone, inbox, attack,
                                self.swarm_config.intercept, self.clock, guard=guard,
                                keep_recent_s=STALE_DETECTION_S)
         return make
@@ -142,9 +131,7 @@ class SimSurveillance(SurveillanceWorld):
     def step(self) -> None:
         """One STEP_S: setpoints, images, the patrols, messages, then the drones move."""
         now = self.time
-        if self.flight is not None:
-            self.flight.step()
-        for f in self.flights:
+        for f in list(self.flights.values()):
             f.step()
         for i, d in self.patrols.items():
             self._look(i, d, now)
@@ -174,18 +161,13 @@ class SimSurveillance(SurveillanceWorld):
         for d in self.patrols.values():
             d.drone.advance(STEP_S)
             d.drone.stamp = self.time
-        for h, drone in self._hostiles.items():
-            if self._present[h]:
-                drone.advance(STEP_S)
-            drone.stamp = self.time
-        bodies = {i: d.drone.position for i, d in self.patrols.items()}
-        if self._multi_judges is not None:
-            self.observe_truth_many(self.time, bodies, {
-                h: drone.position if self._present[h] else None
-                for h, drone in self._hostiles.items()})
-        else:
-            self.observe_truth(self.time, bodies, self._hostile_position(),
-                               lambda: {i: self.camera_pose(d.drone) for i, d in self.patrols.items()})
+        for h, hostile in self.hostiles.items():
+            if h in self.present:
+                hostile.advance(STEP_S)
+            hostile.stamp = self.time
+        self.observe_truth(self.time, {i: d.drone.position for i, d in self.patrols.items()},
+                           self._hostile_positions(),
+                           lambda: {i: self.camera_pose(d.drone) for i, d in self.patrols.items()})
 
     def _deliver(self, orders) -> None:
         for order in orders:
@@ -204,19 +186,20 @@ class SimSurveillance(SurveillanceWorld):
         pitch, yaw = drone.gimbal_aim or (0.0, 0.0)
         return aimed_camera(drone.position, pitch, math.degrees(drone.yaw) + yaw)
 
-    def _hostile_position(self):
-        return self.hostile.position if self.hostile_present else None
+    def _hostile_positions(self) -> dict:
+        return {h: (drone.position if h in self.present else None)
+                for h, drone in self.hostiles.items()}
 
-    def _nearest_hostile(self, at):
-        """What a camera can see: the nearest hostile there is (the fake detector knows one)."""
-        there = [drone.position for h, drone in self._hostiles.items() if self._present[h]]
-        return min(there, key=lambda p: math.dist(p, at)) if there else None
+    def _nearest_hostile(self, camera: dict):
+        """The hostile drone in the air nearest the camera, or None."""
+        flying = [self.hostiles[h].position for h in self.present]
+        return min(flying, key=lambda p: math.dist(p, camera['position']), default=None)
 
     def _look(self, drone_id: int, d: SimDefender, now: float) -> None:
         detector = d.detector
         if detector.wants_image(now):
             camera = self.camera_pose(d.drone)
-            hostile = self._nearest_hostile(d.drone.position)
+            hostile = self._nearest_hostile(camera)
             detector.observe(now, camera, hostile)
             if self.options.record:
                 self._records[self.index[drone_id]].append(
@@ -245,19 +228,19 @@ class SimSurveillance(SurveillanceWorld):
 
     # --- the hostile drone -----------------------------------------------------
 
-    def place_hostile(self, start, goal, speed, hostile_id=None) -> None:
-        hid = self.hostile_id if hostile_id is None else hostile_id
-        h = self._hostiles[hid]
-        h.position, h.velocity, h.target = tuple(start), (0.0, 0.0, 0.0), tuple(start)
-        h.max_speed = speed + HOSTILE_SPEED_MARGIN
-        h.armed = h.offboard = True
-        h.set_position(*start, yaw=math.atan2(goal[1] - start[1], goal[0] - start[0]))
-        self._present[hid] = True
+    def place_hostiles(self, placements) -> None:
+        for hostile_id, start, toward, speed in placements:
+            h = self.hostiles[hostile_id]
+            h.position, h.velocity, h.target = tuple(start), (0.0, 0.0, 0.0), tuple(start)
+            h.max_speed = speed + HOSTILE_SPEED_MARGIN
+            h.armed = h.offboard = True
+            h.set_position(*start, yaw=math.atan2(toward[1] - start[1], toward[0] - start[0]))
+            self.present.add(hostile_id)
 
-    def remove_hostile(self, hostile_id=None) -> None:
-        hid = self.hostile_id if hostile_id is None else hostile_id
-        self._present[hid] = False
-        self._hostiles[hid].armed = self._hostiles[hid].offboard = False
+    def remove_hostile(self, hostile_id: int | None = None) -> None:
+        for h in (self.hostile_ids if hostile_id is None else (hostile_id,)):
+            self.present.discard(h)
+            self.hostiles[h].armed = self.hostiles[h].offboard = False
 
     def report_kill(self, drone_id: int) -> None:
         self._deliver(self.station.on_event(EventMsg(drone_id, 'kill'), self.time))
@@ -282,10 +265,7 @@ class SimSurveillance(SurveillanceWorld):
                 self.log.info('--birds ignored in the fast simulation (no camera images)')
 
     def stop_and_land(self) -> None:
-        if self.flight is not None:
-            self.flight.stop()
-            self.flight = None
+        self.stop_flights()
         for d in self.patrols.values():
             d.patrol.stop()
-        for h in self.hostile_ids:
-            self.remove_hostile(h)
+        self.remove_hostile()

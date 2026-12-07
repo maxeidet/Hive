@@ -14,21 +14,36 @@ SurveillanceWorld is what the scenarios use; it has two backends with the same i
 fly() is one run, the same on both: the hostile drone is placed at its start, the
 defenders get back on patrol, the hostile flies its track and the run ends with a hit,
 at the end of the track, at `timeout` or when `end` says so.
+
+fly_wave() is a run with several hostile drones (Options.hostiles of attack.target_ids;
+scenarios/scaled.yaml), each on its own track and setting off after its own delay. A hit
+hostile is removed at once (the base station gets the `kill`) and the others fly on; one
+that reaches the end of its track is removed too. The run ends when every hostile is hit
+or done, at `timeout`, or when `end` says so. fly() is fly_wave() with one hostile.
+
+A defender that crashes (upside down, or down on the ground: scenarios/crash.py) sits out
+the rest of the run, which is scored as it happened. Between runs, before the next one, it
+is respawned below its slot and flies back up to it (Gazebo only; the fast simulation has
+no crashes). With restart_on_crash (baseline_eval --restart-on-crash) it is not: the world
+sets restart_needed instead, and the scenario ends so that its launcher restarts Gazebo
+with every drone fresh (common.RestartGazebo). Each run's crashes are in Flight.crashes, with their cause: 'intercept' when
+the drone that hit crashed with the hit (the run is still a hit), else 'other'.
 """
 import math
 import threading
 from dataclasses import dataclass, field, replace
 
 from swarm_backend.config import SwarmConfig, Vector3
-from swarm_backend.intercept.arc_eval import TruthPoint
+from swarm_backend.evaluation.arc_eval import TruthPoint
 from swarm_backend.intercept.attack import State
-from swarm_backend.intercept.attack_scenario import ClosestApproach
-from swarm_backend.intercept.base_station import Mode
+from swarm_backend.evaluation.attack_scenario import ClosestApproach
+from swarm_backend.swarm.base_station import Mode
 from swarm_backend.intercept.detection import fake_config
 from swarm_backend.intercept.interceptor import Status
-from swarm_backend.intercept.mock import HostileFlight
-from swarm_backend.intercept.paths import Path as Track
-from swarm_backend.intercept.paths import polyline_length
+from swarm_backend.evaluation.mock import HostileFlight
+from swarm_backend.evaluation.paths import Path as Track
+from swarm_backend.evaluation.paths import polyline_length
+from swarm_backend.scenarios.crash import Crash, crash_cause
 
 SLOT_TOLERANCE_M = 2.0
 SETUP_TIMEOUT_S = 900.0  # climbs and repositioning, slow when Gazebo is
@@ -51,8 +66,12 @@ class Options:
     tracker: str = 'confirmer'  # real detector's tracker (detect/live.py --tracker)
     detect_args: tuple[str, ...] = ()  # more detect/live.py options, e.g. ('--detector', 'yolo')
     guidance: str = 'pursuit'  # the defenders' attack: pursuit (the baseline) or mpc
+    hostiles: int = 1  # how many of attack.target_ids the world flies (the first N)
+    truth_log: str | None = None  # folder: each real detector logs against the truth there
 
     def __post_init__(self):
+        if self.hostiles < 1:
+            raise ValueError('hostiles must be at least 1')
         if self.detector not in DETECTORS:
             raise ValueError(f'detector must be one of {DETECTORS}')
         if self.tracker not in TRACKERS:
@@ -71,6 +90,33 @@ class Options:
         return ', '.join(parts)
 
 
+@dataclass(frozen=True)
+class Leg:
+    """One hostile drone's part in a run (fly_wave)."""
+    hostile_id: int
+    points: tuple  # world NED, an open polyline from its start to its goal
+    speed: float  # m/s
+    delay: float = 0.0  # seconds after the run starts that it sets off
+
+
+@dataclass
+class HostileRun:
+    """What happened to one hostile drone in a run. Times are seconds since the run
+    started (Flight.t0), except t_done (the world's clock)."""
+    hostile_id: int
+    judges: dict  # defender id -> ClosestApproach against this hostile
+    track_time: float  # seconds its track takes
+    delay: float = 0.0  # when it set off
+    killer: int | None = None
+    hit_t: float | None = None
+    t_done: float | None = None  # clock when it was hit or reached its goal; None: neither
+    hostile_at: Vector3 | None = None  # where it was when it was done (or the run ended)
+
+    @property
+    def reached_goal(self) -> bool:
+        return self.killer is None and self.t_done is not None
+
+
 @dataclass
 class Flight:
     """What happened in one run. Times are seconds since the hostile drone set off,
@@ -87,45 +133,24 @@ class Flight:
     truth: list = field(default_factory=list)  # [TruthPoint]
     records: dict = field(default_factory=dict)  # defender index -> [detector record]
     statuses: list = field(default_factory=list)  # (stamp, {defender index: Status})
+    # Defenders that crashed in the run (or on the way back after it), respawned before the
+    # next: [{'drone', 't' (s since set off), 'reason', 'cause' ('intercept' or 'other')}]
+    crashes: list = field(default_factory=list)
+    # Every hostile drone in the run (fly_wave), in the order of its legs; with one,
+    # judges/killer/hostile_at above are its own.
+    hostiles: dict = field(default_factory=dict)  # hostile id -> HostileRun
+    engagements: list = field(default_factory=list)  # (t, defender) each time one was sent
 
     def hit_time(self, drone_id: int) -> float | None:
         h = self.judges[drone_id].hit_time
         return None if h is None else h - self.t0
 
 
-@dataclass
-class Leg:
-    """One hostile's flight in a run with several (fly_many), world NED."""
-    hostile_id: int
-    start: Vector3
-    goal: Vector3
-    speed: float
-    path: list | None = None  # an open polyline from start to goal (paths.inbound); None: straight
-
-
-@dataclass
-class HostileResult:
-    hostile_id: int
-    killer: int | None  # the defender that hit it
-    hit_time: float | None  # seconds since the release
-    closest: float  # metres, the nearest any defender came
-    closest_by: int | None
-
-
-@dataclass
-class MultiFlight:
-    """What happened in a run with several hostiles (fly_many)."""
-    t0: float
-    t_end: float
-    results: list  # [HostileResult], in the legs' order
-    engaged: dict = field(default_factory=dict)  # hostile id -> (t, defender) first sent at it
-
-
 class SurveillanceWorld:
     """The backend-independent part. A backend sets `patrols` (id -> anything with
     `.patrol`, a PatrolAction, and `.drone`), `station` (with `.station`, the BaseStation,
-    and `.orders`), `hostile` (a Drone) and `log`, and implements the methods below that
-    raise NotImplementedError."""
+    and `.orders`), `hostiles` (hostile id -> Drone, for hostile_ids; `hostile` is the
+    first) and `log`, and implements the methods below that raise NotImplementedError."""
 
     backend = ''
 
@@ -134,31 +159,37 @@ class SurveillanceWorld:
         self.surv = s = swarm_config.surveillance
         self.attack_config = self.make_attack_config(swarm_config.attack, options)
         self.swarm_config = replace(swarm_config, attack=self.attack_config)
-        self.hostile_id = self.attack_config.target_id
-        second = swarm_config.attack.second_target_id
-        self.hostile_ids = (self.hostile_id,) + (() if second is None else (second,))
+        available = swarm_config.hostile_ids
+        if options.hostiles > len(available):
+            raise RuntimeError(f'{options.hostiles} hostile drones asked for, but the config '
+                               f'has {len(available)} (attack.target_ids {list(available)})')
+        self.hostile_ids = tuple(available[:options.hostiles])  # the ones this world flies
+        self.hostile_id = self.hostile_ids[0]
         self.ids = tuple(s.drone_ids)
-        if self.hostile_id in self.ids:
-            raise RuntimeError(f'attack.target_id {self.hostile_id} is also a defender '
+        both = [h for h in self.hostile_ids if h in self.ids]
+        if both:
+            raise RuntimeError(f'Hostile drone(s) {both} are also defenders '
                                f'(surveillance.drone_ids {list(self.ids)})')
         self.index = {d: i for i, d in enumerate(self.ids)}  # slot order, left to right
         self.heading = math.radians(s.threat_heading_deg)
         self.patrols: dict = {}
         self.station = None
         self.hostile = None
+        self.hostiles: dict = {}
         self.log = None
-        self.flight: HostileFlight | None = None
+        self.flights: dict[int, HostileFlight] = {}  # hostile id -> its flight, while it flies
+        # The referee: hostile id -> {defender id -> ClosestApproach}, for the hostiles still
+        # flying in a run. `judges` is the first hostile's (what fly() scores).
+        self.referees: dict[int, dict[int, ClosestApproach]] = {}
         self.judges: dict[int, ClosestApproach] | None = None
         self.truth_log: list[TruthPoint] | None = None
         self._last_truth = -math.inf
-        self._previous_truth = None  # (stamp, bodies, hostile, cameras) of the last poses
-        self._hostile_truth: Vector3 | None = None
+        self._previous_truth = None  # (stamp, bodies, hostiles, cameras) of the last poses
+        self._hostile_truth: dict = {}  # hostile id -> its latest true position (or None)
         self._sightings: list[tuple[float, int]] = []
+        self._reported_crashes: set[Crash] = set()  # in a Flight already
         self._lock = threading.Lock()
-        self.flights: list[HostileFlight] = []  # fly_many: one per hostile, stepped like `flight`
-        self._multi_judges: dict | None = None  # fly_many: hostile id -> {defender: ClosestApproach}
-        self._multi_truth: dict = {}  # fly_many: hostile id -> true position (None when gone)
-        self.birds = 0  # birds flying in with each hostile (baseline_eval --birds; Gazebo only)
+        self.birds = 0  # birds flying in with each run (baseline_eval --birds; Gazebo only)
         self.bird_seed: int | None = None
 
     @staticmethod
@@ -189,29 +220,21 @@ class SurveillanceWorld:
         """The defenders in the air and on patrol."""
         raise NotImplementedError
 
-    def place_hostile(self, start: Vector3, goal: Vector3, speed: float,
-                      hostile_id: int | None = None) -> None:
-        """The hostile drone (`hostile_id`, default target_id) hovering at `start`, facing
-        `goal`, ready to fly at `speed`."""
+    def place_hostiles(self, placements: list) -> None:
+        """Each (hostile id, start, toward, speed): that hostile drone hovering at `start`,
+        facing `toward`, ready to fly at `speed`."""
         raise NotImplementedError
 
     def remove_hostile(self, hostile_id: int | None = None) -> None:
-        """Shot down, or out of the way: no defender can see it any more."""
+        """Shot down, or out of the way: no defender can see it any more. None: every
+        hostile drone of the world."""
         raise NotImplementedError
 
-    def place_hostiles(self, legs: list) -> None:
-        """Every leg's hostile hovering at its start. One after the other here; a backend may
-        prepare them together (Gazebo: each restart and climb takes about a minute)."""
-        for leg in legs:
-            points = [tuple(leg.start), tuple(leg.goal)] if leg.path is None else \
-                [tuple(x) for x in leg.path]
-            self.place_hostile(leg.start, points[1], leg.speed, hostile_id=leg.hostile_id)
-
-    def hostile_drone(self, hostile_id: int):
-        """The Drone that flies hostile `hostile_id` (HostileFlight steers it)."""
-        if hostile_id == self.hostile_id:
-            return self.hostile
-        raise NotImplementedError
+    def stop_flights(self) -> None:
+        """Every hostile flight stopped (the drones hold where they are)."""
+        flights, self.flights = self.flights, {}
+        for f in flights.values():
+            f.stop()
 
     def report_kill(self, drone_id: int) -> None:
         """Tell the base station that `drone_id` destroyed its target."""
@@ -227,9 +250,23 @@ class SurveillanceWorld:
     def stop_and_land(self) -> None:
         raise NotImplementedError
 
+    def crashed(self) -> dict[int, Crash]:
+        """Defenders that have crashed and are not respawned yet. None in a backend
+        without crashes (the fast simulation)."""
+        return {}
+
+    def respawn_defenders(self, drone_ids: list[int]) -> None:
+        """Start crashed defenders again, back in the air on their slots and patrolling."""
+
+    def stop_for_restart(self) -> None:
+        """The end before the launcher restarts Gazebo: stop what runs, without landing
+        (the drones go with Gazebo). Backends without that restart just land."""
+        self.stop_and_land()
+
     def start_extras(self, start: Vector3, goal: Vector3, speed: float) -> None:
-        """Right before the hostile sets off from `start` toward `goal`: what else flies in
-        with it (the Gazebo backend's birds). Nothing here."""
+        """Once the hostile drones are placed, before the patrol wait and the release: what
+        else flies in with the first one, from `start` toward `goal` (the Gazebo backend's
+        birds). Nothing here."""
 
     def stop_extras(self) -> None:
         """The run is over (or failed): stop and remove what start_extras started."""
@@ -240,6 +277,11 @@ class SurveillanceWorld:
         start = self.clock()
         self.wait_until(lambda: self.clock() - start >= seconds, SETUP_TIMEOUT_S,
                         f'{seconds} s of simulation time')
+
+    def hold_fire(self, on: bool) -> None:
+        """Every defender sweeps but does not report or attack what it sees (PatrolAction.hold)."""
+        for p in self.patrols.values():
+            p.patrol.hold = on
 
     def alive(self) -> list[int]:
         """Defenders the base station still counts."""
@@ -255,8 +297,39 @@ class SurveillanceWorld:
                 and patrol.drone.reached(SLOT_TOLERANCE_M))
 
     def wait_patrol(self) -> None:
-        self.wait_until(lambda: all(self.on_patrol(i) for i in self.alive()), SETUP_TIMEOUT_S,
-                        'every defender to be back on patrol')
+        """Every defender back on patrol, except the crashed ones (they never get there)."""
+        self.wait_until(lambda: all(self.on_patrol(i) for i in self.alive()
+                                    if i not in self.crashed()),
+                        SETUP_TIMEOUT_S, 'every defender to be back on patrol')
+
+    def note_crashes(self, flight: Flight) -> None:
+        """Between runs: record the run's crashes in `flight`, then respawn those drones
+        and wait until every defender is on patrol again."""
+        crashes = self.crashed()
+        if not crashes:
+            return
+        restart = getattr(self, 'restart_on_crash', False)
+        hits = [(r.killer, r.judges[r.killer].hit_time) for r in flight.hostiles.values()
+                if r.killer is not None]
+        if not hits and flight.killer is not None:
+            hits = [(flight.killer, flight.judges[flight.killer].hit_time)]
+        for d, crash in sorted(crashes.items()):
+            if crash in self._reported_crashes:  # a respawn that failed before: tried again
+                continue
+            self._reported_crashes.add(crash)
+            cause = ('intercept' if any(crash_cause(crash, k, t) == 'intercept' for k, t in hits)
+                     else 'other')
+            flight.crashes.append({'drone': d, 't': round(crash.time - flight.t0, 2),
+                                   'reason': crash.reason, 'cause': cause})
+            self.log.warning(f'Drone {d} crashed at t={crash.time - flight.t0:.1f} s '
+                             f'({crash.reason}, cause: {cause}): '
+                             + ('Gazebo is restarted before the next run' if restart
+                                else 'respawning it'))
+        if restart:
+            self.restart_needed = True
+            return
+        self.respawn_defenders(sorted(crashes))
+        self.wait_patrol()
 
     def status(self, drone_id: int) -> Status:
         """What the defender's attack is doing, as the evaluation harness counts it."""
@@ -272,21 +345,23 @@ class SurveillanceWorld:
         with self._lock:
             self._sightings.append((now, drone_id))
 
-    def observe_truth(self, stamp: float, bodies: dict, hostile: Vector3 | None,
+    def observe_truth(self, stamp: float, bodies: dict, hostiles: dict,
                       cameras=None) -> None:
-        """The true positions at `stamp`: `bodies` by defender id, the hostile drone (None
-        when it is gone) and `cameras()`, which gives the camera poses by defender id
-        (only called when they are recorded)."""
-        self._hostile_truth = hostile
-        judges = self.judges
+        """The true positions at `stamp`: `bodies` by defender id, `hostiles` by hostile id
+        (None for one that is gone) and `cameras()`, which gives the camera poses by
+        defender id (only called when they are recorded)."""
+        self._hostile_truth = hostiles
         new_hit = False
-        if judges is not None and hostile is not None:
+        for h, judges in list(self.referees.items()):
+            hostile = hostiles.get(h)
+            if hostile is None:
+                continue
             for i, judge in judges.items():
                 if bodies.get(i) is not None:
                     was_hit = judge.hit
                     judge.update(bodies[i], hostile, stamp)
                     new_hit = new_hit or (judge.hit and not was_hit)
-        previous, self._previous_truth = self._previous_truth, (stamp, bodies, hostile, cameras)
+        previous, self._previous_truth = self._previous_truth, (stamp, bodies, hostiles, cameras)
         log = self.truth_log
         if log is None or cameras is None:
             return
@@ -294,132 +369,52 @@ class SurveillanceWorld:
             # The referee decided on the segment from the previous poses to these: record
             # both, so the scoring (arc_eval.intercept_samples) sees the same contact.
             if previous is not None and previous[3] is not None \
-                    and previous[0] > self._last_truth and previous[2] is not None:
+                    and previous[0] > self._last_truth \
+                    and any(p is not None for p in previous[2].values()):
                 self._log_truth(log, *previous)
         elif stamp - self._last_truth < TRUTH_PERIOD_S:
             return
-        self._log_truth(log, stamp, bodies, hostile, cameras)
+        self._log_truth(log, stamp, bodies, hostiles, cameras)
 
-    def observe_truth_many(self, stamp: float, bodies: dict, hostiles: dict) -> None:
-        """fly_many's referee: the true positions at `stamp`, the hostiles by id (None when
-        gone). Each (defender, hostile) has its own ClosestApproach."""
-        self._hostile_truth = hostiles.get(self.hostile_id)
-        self._multi_truth = dict(hostiles)
-        judges = self._multi_judges
-        if judges is None:
-            return
-        for h, per_defender in judges.items():
-            position = hostiles.get(h)
-            if position is None:
-                continue
-            for i, judge in per_defender.items():
-                if bodies.get(i) is not None:
-                    judge.update(bodies[i], position, stamp)
-
-    def fly_many(self, legs: list, timeout: float = math.inf) -> MultiFlight:
-        """One run with several hostiles released together (Leg each). A hit takes out that
-        hostile only (and tells the base station); the run ends when every hostile is down,
-        every track is flown, or at `timeout` (seconds since the release)."""
-        self.read_records()
-        self.place_hostiles(legs)
-        self.start_extras(legs[0].start, legs[0].goal, legs[0].speed)  # before the release (fly)
-        try:
-            self.wait_patrol()
-            self.wait_sim(SETTLE_S)
-        except BaseException:
-            self.stop_extras()
-            raise
-        alive = self.alive()
-        ids = [leg.hostile_id for leg in legs]
-        judges = {h: {d: ClosestApproach(self.options.hit_radius) for d in alive} for h in ids}
-        tracks, track_time = {}, {}
-        for leg in legs:
-            points = [tuple(leg.start), tuple(leg.goal)] if leg.path is None else \
-                [tuple(x) for x in leg.path]
-            tracks[leg.hostile_id] = Track(points, leg.speed)
-            track_time[leg.hostile_id] = polyline_length(points) / leg.speed
-        flights = {h: HostileFlight(self.hostile_drone(h), tracks[h], self.clock) for h in ids}
-        down: dict[int, tuple[float, int]] = {}
-        engaged: dict[int, tuple[float, int]] = {}
-        modes = {d: self.patrols[d].patrol.mode for d in alive}
-        self._multi_judges, self.flights = judges, list(flights.values())
-        t0 = t_end = self.clock()
-        try:
-            for f in flights.values():
-                f.start()
-            t0 = self.clock()
-            while True:
-                now = self.clock()
-                t = now - t0
-                for d in alive:
-                    mode = self.patrols[d].patrol.mode
-                    if mode is not modes[d]:
-                        modes[d] = mode
-                        if mode is Mode.ENGAGE:
-                            here = self.patrols[d].drone.position
-                            left = [(math.dist(here, p), h) for h, p in self._multi_truth.items()
-                                    if p is not None and h not in down and h not in engaged]
-                            if left:
-                                engaged[min(left)[1]] = (t, d)
-                            self.log.info(f'  t={t:6.1f} s drone {d} ENGAGE')
-                for h in ids:
-                    if h in down:
-                        continue
-                    hits = [(j.hit_time, d) for d, j in judges[h].items() if j.hit]
-                    if hits:
-                        when, killer = min(hits)
-                        down[h] = (when - t0, killer)
-                        flights[h].stop()
-                        self.remove_hostile(h)
-                        self.log.info(f'  t={t:6.1f} s drone {killer} hit hostile {h}')
-                        self.report_kill(killer)
-                if len(down) == len(ids):
-                    break
-                if t >= timeout or all(t >= track_time[h] for h in ids if h not in down):
-                    break
-                self.pause()
-        finally:
-            t_end = self.clock()
-            for f in flights.values():
-                f.stop()
-            self.flights, self._multi_judges = [], None
-            for h in ids:
-                if h not in down:
-                    self.remove_hostile(h)
-            self.stop_extras()  # after the hostiles are out (see fly)
-        results = []
-        for h in ids:
-            best = min(judges[h].items(), key=lambda kv: kv[1].closest, default=(None, None))
-            killer_t = down.get(h)
-            results.append(HostileResult(
-                h, killer_t[1] if killer_t else None, killer_t[0] if killer_t else None,
-                best[1].closest if best[1] is not None else math.inf, best[0]))
-        try:
-            self.wait_patrol()
-        except TimeoutError as e:
-            self.log.warning(str(e))
-        self.after_run()
-        self.read_records()
-        return MultiFlight(t0, t_end, results, engaged)
-
-    def _log_truth(self, log: list, stamp: float, bodies: dict, hostile, cameras) -> None:
+    def _log_truth(self, log: list, stamp: float, bodies: dict, hostiles: dict,
+                   cameras) -> None:
         self._last_truth = stamp
         poses = cameras()
         log.append(TruthPoint(
             stamp, {self.index[i]: p for i, p in bodies.items() if p is not None},
-            {self.index[i]: p for i, p in poses.items() if p is not None}, hostile))
+            {self.index[i]: p for i, p in poses.items() if p is not None},
+            hostiles.get(self.hostile_id),
+            {h: p for h, p in hostiles.items() if p is not None}))
 
     def fly(self, start: Vector3, goal: Vector3, speed: float, timeout: float = math.inf,
             end=None, path: list[Vector3] | None = None) -> Flight:
-        """One run: the hostile drone flies from `start` to `goal` (world NED) at `speed`,
-        straight, or along `path` (an open polyline from start to goal, paths.inbound).
-        `end(t, hostile position)` ends it early."""
+        """One run: the (first) hostile drone flies from `start` to `goal` (world NED) at
+        `speed`, straight, or along `path` (an open polyline from start to goal,
+        paths.inbound). `end(t, hostile position)` ends it early."""
         points = [tuple(start), tuple(goal)] if path is None else [tuple(p) for p in path]
+        return self.fly_wave([Leg(self.hostile_id, tuple(points), speed)], timeout, end)
+
+    def fly_wave(self, legs: list[Leg], timeout: float = math.inf, end=None) -> Flight:
+        """One run with every leg's hostile drone (hostile_ids, any order): each waits at
+        its start until its delay is over, then flies its track. `end(t, first leg's
+        hostile position)` ends it early."""
+        if not legs:
+            raise ValueError('A run needs at least one hostile drone')
+        unknown = [leg.hostile_id for leg in legs if leg.hostile_id not in self.hostile_ids]
+        if unknown or len({leg.hostile_id for leg in legs}) != len(legs):
+            raise ValueError(f'Legs for hostile drones {[leg.hostile_id for leg in legs]}: '
+                             f'each must be one of {list(self.hostile_ids)}, once')
+        first = legs[0].hostile_id
         self.read_records()  # skip what came before this run
-        self.place_hostile(start, points[1], speed)  # facing along its first leg
+        # Until the run starts the hostile drones climb to their start points and hover
+        # there, which a detector that sees far (YOLO) can see. An attack on one then would
+        # keep that defender off patrol, and wait_patrol, with the hostiles, waiting.
+        self.hold_fire(True)
+        self.place_hostiles([(leg.hostile_id, leg.points[0], leg.points[1], leg.speed)
+                             for leg in legs])  # facing along its first leg
         # The birds now, not at the release: spawning them takes ~12 sim s, so started at the
         # release they appeared just before the hit (examiner shoot, 24 Nov).
-        self.start_extras(start, goal, speed)
+        self.start_extras(legs[0].points[0], legs[0].points[-1], legs[0].speed)
         try:
             self.wait_patrol()
             self.wait_sim(SETTLE_S)
@@ -427,65 +422,120 @@ class SurveillanceWorld:
             self.stop_extras()
             raise
 
-        track = Track(points, speed)  # closed, but the run ends at the goal
         alive = self.alive()
-        judges = {d: ClosestApproach(self.options.hit_radius) for d in alive}
+        runs = {leg.hostile_id: HostileRun(
+            leg.hostile_id, {d: ClosestApproach(self.options.hit_radius) for d in alive},
+            track_time=polyline_length(leg.points) / leg.speed, delay=leg.delay)
+            for leg in legs}
         with self._lock:
             self._sightings = []
         modes = {d: self.patrols[d].patrol.mode for d in alive}
         statuses = []
         self.truth_log, self._last_truth = [], -math.inf
-        flight = Flight(t0=0.0, t_end=0.0, track_time=polyline_length(points) / speed,
-                        judges=judges, statuses=statuses)
-        self.flight = HostileFlight(self.hostile, track, self.clock)
-        self.judges = judges
+        flight = Flight(t0=0.0, t_end=0.0,
+                        track_time=max(r.delay + r.track_time for r in runs.values()),
+                        judges=runs[first].judges, statuses=statuses, hostiles=runs)
+        self._hostile_truth = {}
+        self.judges = runs[first].judges
+        self.referees = {h: r.judges for h, r in runs.items()}
+        flying = [leg.hostile_id for leg in legs]  # not hit and not at the goal yet
+        waiting = list(legs)  # not set off yet
+        self.hold_fire(False)  # the wave starts: from here every hostile may be attacked
+        t0 = flight.t0 = self.clock()
         try:
-            self.flight.start()
-            t0 = flight.t0 = self.clock()
             while True:
                 now = self.clock()
                 t = now - t0
+                for leg in [leg for leg in waiting if t >= leg.delay]:
+                    waiting.remove(leg)
+                    track = Track(list(leg.points), leg.speed)  # closed; it ends at the goal
+                    f = HostileFlight(self.hostiles[leg.hostile_id], track, self.clock)
+                    self.flights = {**self.flights, leg.hostile_id: f}
+                    f.start()
                 statuses.append((now, {self.index[d]: self.status(d) for d in alive}))
                 for d in alive:
                     mode = self.patrols[d].patrol.mode
                     if mode is not modes[d]:
                         modes[d] = mode
+                        closest = min(j.closest for j in
+                                      (r.judges[d] for r in runs.values()))
                         self.log.info(f'  t={t:6.1f} s drone {d} {mode.value.upper()}, '
-                                      f'closest so far {judges[d].closest:.1f} m')
-                        if mode is Mode.ENGAGE and flight.engaged is None:
-                            flight.engaged = (t, d)
-                hits = [(j.hit_time, d) for d, j in judges.items() if j.hit]
-                if hits:
-                    flight.killer = min(hits)[1]
-                    break
-                if t >= flight.track_time or t >= timeout or (
-                        end is not None and end(t, self._hostile_truth)):
+                                      f'closest so far {closest:.1f} m')
+                        if mode is Mode.ENGAGE:
+                            flight.engagements.append((t, d))
+                            if flight.engaged is None:
+                                flight.engaged = (t, d)
+                for h in list(flying):
+                    r = runs[h]
+                    hits = [(j.hit_time, d) for d, j in r.judges.items() if j.hit]
+                    if hits:
+                        hit_time, r.killer = min(hits)
+                        r.hit_t = hit_time - t0
+                    elif t < r.delay + r.track_time:
+                        continue
+                    r.t_done = self.clock()
+                    flying.remove(h)
+                    self._finish_hostile(r)
+                    if len(legs) > 1:  # out of the way at once: the others fly on
+                        self.remove_hostile(h)
+                        if r.killer is not None:
+                            self.report_kill(r.killer)
+                if not flying or t >= timeout or (
+                        end is not None and end(t, self._hostile_truth.get(first))):
                     break
                 self.pause()
         finally:
-            flight.t_end = self.clock()
-            self.judges = None
-            flight.hostile_at = self._hostile_truth
-            self.flight.stop()
-            self.flight = None
-            self.remove_hostile()
-            # After the hostile is out: stopping the birds takes seconds (each is removed
+            done = [r.t_done for r in runs.values() if r.t_done is not None]
+            flight.t_end = max(done) if not flying and done else self.clock()
+            for h in flying:  # the run ended before this one was done
+                self._finish_hostile(runs[h])
+            self.referees, self.judges = {}, None
+            self.stop_flights()
+            for h in ([first] if len(legs) == 1 else flying):
+                self.remove_hostile(h)
+            # After the hostiles are out: stopping the birds takes seconds (each is removed
             # from Gazebo), and a hit hostile left that long tumbles on in the films.
             self.stop_extras()
             flight.truth, self.truth_log = self.truth_log, None
-        if flight.killer is not None:
+        flight.killer = runs[first].killer
+        flight.hostile_at = runs[first].hostile_at
+        if len(legs) == 1 and flight.killer is not None:
             self.report_kill(flight.killer)
+        killers = [r.killer for r in runs.values() if r.killer is not None]
         killed_at = self.clock()
         with self._lock:
             flight.sightings = [(t - t0, i) for t, i in self._sightings]
         try:
             self.wait_patrol()
-            if flight.killer is not None:
+            if flight.killer is not None and flight.killer not in self.crashed():
                 flight.return_s = self.clock() - killed_at
                 self.log.info(f'Drone {flight.killer} back on patrol after '
                               f'{flight.return_s:.1f} s')
+            for k in killers:
+                if k != flight.killer and k not in self.crashed():
+                    self.log.info(f'Drone {k} back on patrol')
         except TimeoutError as e:
             self.log.warning(str(e))
         self.after_run()
         flight.records = self.read_records()
+        try:  # between runs: after the records, so the respawn is in none of them
+            self.note_crashes(flight)
+        except (RuntimeError, TimeoutError) as e:
+            # Carry on with the drones that fly; the next run tries the respawn again.
+            self.log.warning(f'Respawn failed: {e}')
         return flight
+
+    def _finish_hostile(self, r: HostileRun) -> None:
+        """One hostile drone is done (hit, at its goal, or the run ended): its referee and
+        its flight stop, and where it was is kept."""
+        h = r.hostile_id
+        r.hostile_at = self._hostile_truth.get(h)
+        self.referees = {k: v for k, v in self.referees.items() if k != h}
+        f = self.flights.get(h)
+        if f is not None:
+            self.flights = {k: v for k, v in self.flights.items() if k != h}
+            f.stop()
+        if r.killer is not None:
+            self.log.info(f'  hostile {h} hit by drone {r.killer} at t={r.hit_t:.1f} s')
+        elif r.t_done is not None:
+            self.log.info(f'  hostile {h} reached the end of its track')

@@ -257,7 +257,7 @@ again.
 
 **Angles** (`recording_config.json`, `replay_angles`). Positions are Gazebo ENU: x east, y
 north, z up. The defenders are `x500_gimbal_1..3`, left to right on the arc, 150 m north of the
-base at 40 m. The hostile is `x500_4`.
+base at 40 m. The hostile is `x500_hostile_4` (model gz_x500_hostile).
 
 | Angle | What |
 |---|---|

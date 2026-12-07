@@ -48,7 +48,7 @@ def test_facts_values(tmp_path):
     assert t.facts['closest_pass_m'] < 1.6
     sims, rows = load_poses(tmp_path / 'poses.jsonl')
     s = truth['sighting'][0]
-    a, h = pose_at(sims, rows, 'x500_gimbal_3', s)[0], pose_at(sims, rows, 'x500_4', s)[0]
+    a, h = pose_at(sims, rows, 'x500_gimbal_3', s)[0], pose_at(sims, rows, 'x500_hostile_4', s)[0]
     assert t.facts['sighting_range_m'] == pytest.approx(math.dist(a, h), abs=1.0)
     assert t.facts['sighting_to_hit_s'] == pytest.approx(4.0, abs=0.15)
     assert t.facts['release_to_sighting_s'] == pytest.approx(10.0, abs=0.15)
@@ -174,7 +174,7 @@ def test_single_hostile_moments_unchanged(tmp_path):
 def test_run_json_lists_both_hostiles(tmp_path):
     make_run(tmp_path, videos=False, hostiles=2)
     from swarm_backend.demo.runinfo import read_run_info
-    assert read_run_info(tmp_path).hostiles == ['x500_4', 'x500_5']
+    assert read_run_info(tmp_path).hostiles == ['x500_hostile_4', 'x500_hostile_5']
 
 
 def test_hit_counted_when_taken_out_late(tmp_path):

@@ -30,7 +30,7 @@ def test_hostile_hidden_in_graveyard(tmp_path):
     before = render_frame(st, hit - 0.5)
     after = render_frame(st, hit + 0.5)
     from swarm_backend.ui.camera_video import pose_at
-    p = pose_at(st.sims, st.rows, 'x500_4', hit - 0.3)[0]
+    p = pose_at(st.sims, st.rows, 'x500_hostile_4', hit - 0.3)[0]
     u, v = project(st, p[0], p[1])
     assert near_colour(before, u, v, HOSTILE)
     assert not near_colour(after, u, v, HOSTILE)
@@ -94,7 +94,7 @@ def test_estimate_drawn(tmp_path):
     st = map_state(tmp_path)
     sim = truth['sighting'][0] + 2.0
     from swarm_backend.ui.camera_video import pose_at
-    h = pose_at(st.sims, st.rows, 'x500_4', sim)[0]
+    h = pose_at(st.sims, st.rows, 'x500_hostile_4', sim)[0]
     u, v = project(st, h[0] - 1.0 + 40.0, h[1] + 1.5)
     assert ring_hit(render_frame(st, sim), u, v, HOSTILE)
     make_run(tmp_path / 'nodet', takes=1, videos=False, detect=False)
@@ -117,7 +117,7 @@ def test_no_estimate_after_hit(tmp_path):
     shift_detections(tmp_path, 40.0, keep_after_hit=2.0, hit=hit)
     st = map_state(tmp_path)
     from swarm_backend.ui.camera_video import pose_at
-    h = pose_at(st.sims, st.rows, 'x500_4', hit - 0.2)[0]
+    h = pose_at(st.sims, st.rows, 'x500_hostile_4', hit - 0.2)[0]
     u, v = project(st, h[0] + 39.0, h[1] + 1.5)
     assert not near_colour(render_frame(st, hit + 1.0), u, v, HOSTILE, r=30)
 
@@ -154,7 +154,7 @@ def test_map_draws_both_hostiles(tmp_path):
     t = truth['release'][0] + 5.0
     img = render_frame(st, t)
     from swarm_backend.ui.camera_video import pose_at
-    for name in ('x500_4', 'x500_5'):
+    for name in ('x500_hostile_4', 'x500_hostile_5'):
         p = pose_at(st.sims, st.rows, name, t)[0]
         u, v = project(st, p[0], p[1])
         assert near_colour(img, u, v, HOSTILE) or near_colour(img, u, v, GREY), name

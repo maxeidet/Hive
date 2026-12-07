@@ -12,16 +12,17 @@ swarm.yaml; flags override them. All errors are off by default (a perfect detect
 It cheats on purpose (true positions, true camera orientation), and says so in the log.
 """
 import argparse
+import math
 import subprocess
 import sys
 import threading
 
-from swarm_backend import ground_truth
+from swarm_backend.sim import ground_truth
 from swarm_backend.config import default_config_path, load_config
 from swarm_backend.intercept.detection import (
     FRAME_ID, OFFSET_TOPIC, POSITION_TOPIC, FakeDetector, fake_config, topic)
-from swarm_backend.save_images import drone_names
-from swarm_backend.sensor_view import find_sensors
+from swarm_backend.datagen.save_images import drone_names
+from swarm_backend.sim.sensor_view import find_sensors
 
 LOG_PERIOD_S = 2.0  # wall clock
 
@@ -57,7 +58,9 @@ class GazeboTruth:
 
 
 class FakeDetectionNode:
-    """Publishes the two detection topics for `config.attacker_id` from GazeboTruth."""
+    """Publishes the two detection topics for `config.attacker_id` from GazeboTruth. It
+    looks for attack.target_id, or with target_ids for every one of them, seeing the
+    nearest (the real detector locks on one target too)."""
 
     def __init__(self, node, config, truth: GazeboTruth, names: dict[int, str],
                  camera_link: str):
@@ -66,7 +69,8 @@ class FakeDetectionNode:
         self.config = config
         self.detector = FakeDetector(config)
         self.camera_name = names[config.attacker_id]
-        self.target_name = names[config.target_id]
+        self.target_names = [names[t] for t in (config.target_ids or (config.target_id,))]
+        self.target_name = ', '.join(self.target_names)
         self.camera_link = camera_link
         self._Point, self._Vector = PointStamped, Vector3Stamped
         self.position_topic = topic(config.attacker_id, POSITION_TOPIC)
@@ -81,7 +85,8 @@ class FakeDetectionNode:
     def describe(self) -> str:
         d, c = self.detector, self.config
         return (f'FAKE detector (true positions, not the camera): drone {c.attacker_id} '
-                f'({self.camera_name}) looking for drone {c.target_id} ({self.target_name})\n'
+                f'({self.camera_name}) looking for drone(s) '
+                f'{list(c.target_ids or (c.target_id,))} ({self.target_name})\n'
                 f'  {self.position_topic}\n  {self.offset_topic}\n'
                 f'  {1 / d.period:.1f} images/s, confirmed after {d.confirm_frames} in a row, '
                 f'range {d.blind_range:.1f}-{d.max_range:.1f} m, delay {d.delay:.2f} s, '
@@ -91,7 +96,10 @@ class FakeDetectionNode:
         with self._lock:
             if self.detector.wants_image(stamp):
                 camera = ground_truth.camera_pose(poses, self.camera_name, self.camera_link)
-                target = ground_truth.body_position(poses, self.target_name)
+                targets = [t for t in (ground_truth.body_position(poses, name)
+                                       for name in self.target_names) if t is not None]
+                target = None if camera is None else min(
+                    targets, key=lambda t: math.dist(t, camera['position']), default=None)
                 self.detector.observe(stamp, camera, target)
             for image_stamp, found in self.detector.due(stamp):
                 self._publish(image_stamp, found)

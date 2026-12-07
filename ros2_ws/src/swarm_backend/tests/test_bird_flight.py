@@ -2,7 +2,7 @@ import io
 import json
 import random
 
-from swarm_backend.intercept.inbound import plan_birds
+from swarm_backend.evaluation.inbound import plan_birds
 from swarm_backend.scenarios import bird_flight
 
 
@@ -40,7 +40,7 @@ def test_start_writes_the_plan(monkeypatch, tmp_path):
     flight = bird_flight.BirdFlight('hive_base', str(tmp_path / 'birds.log'))
     flight.start(plans(), 12.5)
     proc = FakeProc.started[0]
-    assert proc.args[-3:] == ['-m', 'swarm_backend.birds', 'fly']
+    assert proc.args[-3:] == ['-m', 'swarm_backend.sim.birds', 'fly']
     plan = json.loads(proc.stdin.getvalue())
     assert plan['world'] == 'hive_base' and plan['t0'] == 12.5 and len(plan['birds']) == 3
     assert set(plan['birds'][0]) >= {'name', 'kind', 'start', 'end', 'speed'}

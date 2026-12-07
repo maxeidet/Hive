@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-from swarm_backend.ground_truth import rotate
+from swarm_backend.sim.ground_truth import rotate
 from swarm_backend.ui import debug_video
 
 CONFIG = Path('/workspace/recording/recording_config.json')
@@ -316,7 +316,7 @@ def mover(world: str) -> int:
     from gz.msgs10.pose_v_pb2 import Pose_V
     from gz.transport13 import Node
 
-    from swarm_backend.birds import Gazebo
+    from swarm_backend.sim.birds import Gazebo
 
     node = Node()
     lock, wake = threading.Lock(), threading.Event()
@@ -383,7 +383,7 @@ def record(args) -> int:
     from gz.msgs10.image_pb2 import Image
     from gz.transport13 import Node
 
-    from swarm_backend.birds import Gazebo
+    from swarm_backend.sim.birds import Gazebo
 
     cfg = load_config(args.config)
     live = cfg['live_camera']
