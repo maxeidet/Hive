@@ -102,6 +102,8 @@ def test_only_one_container_job(tmp_path):
 def test_backend_whitelist_and_no_shell():
     argv, _ = dev_gui.backend_argv({'command': 'spawn', 'args': '3; rm -rf ~'})
     assert argv[1:] == ['spawn', '3;', 'rm', '-rf', '~']  # literal arguments, never a shell
+    for cmd in ('build-daep', 'mapview'):
+        assert dev_gui.backend_argv({'command': cmd})[0][1:] == [cmd]
     with pytest.raises(dev_gui.BadRequest):
         dev_gui.backend_argv({'command': 'rm'})
     with pytest.raises(dev_gui.BadRequest):
@@ -206,6 +208,8 @@ def test_camera_drones_from_gz_topics():
     found = dev_gui.camera_drones(topics)
     assert [(d['id'], d['model'], d['cameras']) for d in found] == [
         (1, 'x500_gimbal', ['camera']), (2, 'x500_gimbal', ['camera']), (5, 'x500_depth', ['depth_camera'])]
+    down = dev_gui.camera_drones('/world/w/model/x500_depth_down_0/pose/info\n/depth_camera\n')
+    assert [d['model'] for d in down] == ['x500_depth_down']
     assert dev_gui.camera_drones('/clock\n') == []
 
 

@@ -7,20 +7,22 @@ Kräver Gazebo Harmonic (sdformat 14).
 
 Kör från repots rot:  python3 worlds/generate_hive_base.py
 Slumpen är seedad, så samma skript ger alltid samma värld.
+
+Med --forest skrivs i stället worlds/hive_forest.sdf: samma läger, väg och fordon, men
+glesare detaljerad skog runt lägret (med ett litet tätt bestånd), en smal skogsväg norrut,
+en liten sjö och lågdetaljerad skog över hela marken ut till 500 m. Den yttre skogen bakas
+till några få OBJ-meshar i worlds/hive_forest/ (se OUTER_*), så den laddar snabbt och
+kostar lite minne och fysik.
 """
 
 import math
-import os
 import random
+import sys
 from pathlib import Path
 
-# Skuggor: HIVE_SHADOWS=1 (standard) slår på solens skuggor och scenens skuggor; HIVE_SHADOWS=0
-# ger den gamla skuggfria världen (snabbare att rendera). HIVE_AMBIENT sätter omgivningsljuset
-# (standard 0.55 0.58 0.6; lägre ger mörkare, tydligare skuggor).
-SHADOWS = os.environ.get("HIVE_SHADOWS", "1") != "0"
-AMBIENT = os.environ.get("HIVE_AMBIENT", "0.55 0.58 0.6")
-
-OUT = Path(__file__).with_name("hive_base.sdf")
+FOREST = "--forest" in sys.argv[1:]
+WORLD_NAME = "hive_forest" if FOREST else "hive_base"
+OUT = Path(__file__).with_name(f"{WORLD_NAME}.sdf")
 rng = random.Random(206)
 
 # ----------------------------------------------------------------------------
@@ -145,7 +147,7 @@ def road_y(x):
     return -38.0 + 7.0 * math.sin(x / 45.0)
 
 
-ROAD_X = (-150.0, 150.0)
+ROAD_X = (-500.0, 500.0) if FOREST else (-150.0, 150.0)
 ROAD_W = 5.0
 ACCESS_X = 12.0  # infartens x-läge
 
@@ -156,6 +158,32 @@ def dist_to_road(x, y):
 
 def in_access(x, y, margin=0.0):
     return abs(x - ACCESS_X) < 3.5 + margin and road_y(ACCESS_X) - 2 < y < -8
+
+
+# --- bara --forest -----------------------------------------------------------
+OUTER_HALF = 495.0  # den yttre skogen fyller markplanet (1000 x 1000 m) ut till hit
+TRACK_W = 3.0
+TRACK_X0 = -62.0  # där skogsvägen lämnar grusvägen
+TRACK_Y0 = road_y(TRACK_X0)
+LAKE = (-82.0, 52.0, 18.0, 12.0)  # mitt x, y och halvaxlar: ~100 m väster om lägret
+WATER = (0.10, 0.19, 0.24, 1)
+SHORE = (0.24, 0.21, 0.15, 1)
+
+
+def track_x(y):
+    return TRACK_X0 + 14.0 * math.sin((y - TRACK_Y0) / 35.0)
+
+
+def dist_to_track(x, y):
+    if y < TRACK_Y0 - TRACK_W:
+        return math.inf
+    return abs(x - track_x(y)) * 0.93  # kurvan lutar högst ~22 grader
+
+
+def lake_clearance(x, y):
+    """Ungefärligt avstånd till sjöns strand (negativt = i vattnet)."""
+    lx, ly, rx, ry = LAKE
+    return (math.hypot((x - lx) / rx, (y - ly) / ry) - 1.0) * min(rx, ry)
 
 
 # ----------------------------------------------------------------------------
@@ -200,6 +228,32 @@ for off in (-0.9, 0.9):
 road.add("box", (16, 10, 0.04), (14, -14, 0.022, 0, 0, 0), GRAVEL, shadows=False)
 models.append(road)
 
+if FOREST:
+    # Smal skogsväg (traktorväg) norrut från grusvägen, väster om lägret, förbi sjön
+    track = Model("forest_track")
+    y = TRACK_Y0
+    while y < OUTER_HALF:
+        y2 = min(y + 6.0, OUTER_HALF)
+        x1, x2 = track_x(y), track_x(y2)
+        L = math.hypot(x2 - x1, y2 - y) + 0.4
+        yaw = math.atan2(y2 - y, x2 - x1)
+        cx, cy = (x1 + x2) / 2, (y + y2) / 2
+        track.add("box", (L, TRACK_W, 0.03), (cx, cy, 0.015, 0, 0, yaw), DIRT, shadows=False)
+        for off in (-0.8, 0.8):
+            ox, oy = -math.sin(yaw) * off, math.cos(yaw) * off
+            track.add("box", (L, 0.45, 0.02), (cx + ox, cy + oy, 0.035, 0, 0, yaw), RUT, shadows=False)
+        # Gräsremsa i mitten
+        track.add("box", (L, 0.5, 0.02), (cx, cy, 0.035, 0, 0, yaw), MOSS, shadows=False)
+        y = y2
+    models.append(track)
+
+    # Liten skogssjö: platt ellipsoid med en strandkant av dy under
+    lake = Model("lake")
+    lx, ly, lrx, lry = LAKE
+    lake.add("ell", (lrx + 2.0, lry + 2.0, 0.05), (lx, ly, 0.0, 0, 0, 0), SHORE, shadows=False)
+    lake.add("ell", (lrx, lry, 0.08), (lx, ly, 0.0, 0, 0, 0), WATER, shadows=False)
+    models.append(lake)
+
 # ----------------------------------------------------------------------------
 # Skog: tall- och lövträdsmeshen från Fuel-modellerna "Pine Tree" och "Oak tree"
 # (samma trädfamilj som Baylands, CC0), lagrade i worlds/trees/. De refereras
@@ -213,6 +267,23 @@ TREE_TYPES = {
     "oak": ("oak_tree.dae", "oak_branch.png", "oak_bark.png", 5.0, 6.5, 0.2),
 }
 
+# Kollisionscylindrar nerifrån och upp: (från, till, radie), allt per skala. Mätt på meshen.
+# Högst två per träd: med tre gick simuleringen i 0,63x realtid och med fyra i 0,4x.
+TREE_SOLIDS = {
+    "pine": [(0, 3.0, 0.45), (3.0, 4.5, 0.2)],
+    "oak": [(0, 2.6, 0.3), (2.6, 4.9, 1.75)],
+}
+
+# Gles skog söder om vägen: cirklar (x, y, radie) där bara en del av träden får stå kvar.
+SPARSE_WOODS = [(-45, -75, 22), (12, -82, 24), (62, -68, 20)]
+SPARSE_KEEP = 0.2
+sparse_rng = random.Random(7)  # egen slump, så resten av världen blir som förut
+
+
+def thinned_out(x, y):
+    in_sparse = any(math.hypot(x - sx, y - sy) < r for sx, sy, r in SPARSE_WOODS)
+    return in_sparse and sparse_rng.random() > SPARSE_KEEP
+
 
 def add_tree(m, kind, x, y, s, yaw):
     mesh, leaf, bark, crown_r, height, trunk_r = TREE_TYPES[kind]
@@ -225,13 +296,13 @@ def add_tree(m, kind, x, y, s, yaw):
             f"<material>{extra}<diffuse>1 1 1</diffuse><pbr><metal><albedo_map>{TREES}/{tex}</albedo_map>"
             f"</metal></pbr></material><cast_shadows>false</cast_shadows></visual>"
         )
-    # Förenklad kollision: stam + smal cylinder genom kronan
-    h = height * s
-    cr = crown_r * s * 0.35
-    m.parts.append(
-        f'<collision name="c{m.n}"><pose>{pose(x, y, h / 2, 0, 0, 0)}</pose>'
-        f"<geometry>{geom('cyl', max(trunk_r * s, cr), h)}</geometry></collision>"
-    )
+    # Förenklad kollision: staplade cylindrar som ligger inuti kronan på varje höjd. En enda
+    # cylinder är solid där det inte finns några löv, och det kan ingen lidar eller kamera se.
+    for k, (z0, z1, r) in enumerate(TREE_SOLIDS[kind], 1):
+        m.parts.append(
+            f'<collision name="c{m.n}_{k}"><pose>{pose(x, y, (z0 + z1) / 2 * s, 0, 0, 0)}</pose>'
+            f"<geometry>{geom('cyl', r * s, (z1 - z0) * s)}</geometry></collision>"
+        )
 
 
 def zone_clearance(x, y):
@@ -244,15 +315,60 @@ def zone_clearance(x, y):
 
 
 def clear_of_road(x, y, margin):
-    return dist_to_road(x, y) > ROAD_W / 2 + margin and not in_access(x, y, margin)
+    ok = dist_to_road(x, y) > ROAD_W / 2 + margin and not in_access(x, y, margin)
+    if FOREST:  # skogsvägen och sjön hålls också fria
+        ok = ok and dist_to_track(x, y) > TRACK_W / 2 + margin and lake_clearance(x, y) > margin
+    return ok
 
 
 CELL = 40.0
 forests = {}
 grid = {}
 placed = 0
+removed = 0
 tries = 0
-while placed < TREE_TARGET and tries < 200000:
+# --forest: glesare (bara en del av de mättat utplacerade träden står kvar), utom i ett
+# litet tätt bestånd där träden står närmare och alla får stå kvar.
+DENSE_STANDS = [(52.0, 58.0, 20.0), (-60.0, -95.0, 14.0)]
+FOREST_KEEP = 0.33
+forest_rng = random.Random(311)
+
+
+def in_dense(x, y):
+    return any(math.hypot(x - sx, y - sy) < r for sx, sy, r in DENSE_STANDS)
+
+
+while FOREST and tries < 160000:
+    tries += 1
+    x, y = forest_rng.uniform(-WORLD_R, WORLD_R), forest_rng.uniform(-WORLD_R, WORLD_R)
+    if math.hypot(x, y) > WORLD_R:
+        continue
+    near_road = dist_to_road(x, y) < 12 or dist_to_track(x, y) < 8 or lake_clearance(x, y) < 8
+    kind = "oak" if forest_rng.random() < (0.3 if near_road else 0.08) else "pine"
+    s = forest_rng.uniform(1.3, 1.7) if kind == "oak" else forest_rng.uniform(2.6, 4.0)
+    crown = TREE_TYPES[kind][3] * s
+    if not clear_of_road(x, y, 1.5 + crown * 0.3) or zone_clearance(x, y) < crown * 0.75:
+        continue
+    if math.hypot(x, y) - crown < SPAWN_FREE_R:
+        continue
+    dense = in_dense(x, y)
+    spacing = 3.4 if dense else 4.4
+    gx, gy = int(x // 5), int(y // 5)
+    if any((px - x) ** 2 + (py - y) ** 2 < spacing ** 2
+           for ix in range(gx - 1, gx + 2) for iy in range(gy - 1, gy + 2)
+           for px, py in grid.get((ix, iy), ())):
+        continue
+    grid.setdefault((gx, gy), []).append((x, y))
+    sparse = any(math.hypot(x - sx, y - sy) < r for sx, sy, r in SPARSE_WOODS)
+    keep = 1.0 if dense else 0.12 if sparse else FOREST_KEEP
+    if forest_rng.random() > keep:
+        continue
+    placed += 1
+    key = (int(x // CELL), int(y // CELL))
+    if key not in forests:
+        forests[key] = Model(f"forest_{len(forests)}")
+    add_tree(forests[key], kind, x, y, s, forest_rng.uniform(0, 2 * math.pi))
+while not FOREST and placed < TREE_TARGET and tries < 200000:
     tries += 1
     x, y = rng.uniform(-WORLD_R, WORLD_R), rng.uniform(-WORLD_R, WORLD_R)
     if math.hypot(x, y) > WORLD_R:
@@ -285,8 +401,141 @@ while placed < TREE_TARGET and tries < 200000:
     key = (int(x // CELL), int(y // CELL))
     if key not in forests:
         forests[key] = Model(f"forest_{len(forests)}")
-    add_tree(forests[key], kind, x, y, s, rng.uniform(0, 2 * math.pi))
-models.extend(forests.values())
+    yaw = rng.uniform(0, 2 * math.pi)
+    if thinned_out(x, y):
+        removed += 1
+        continue
+    add_tree(forests[key], kind, x, y, s, yaw)
+models.extend(m for m in forests.values() if m.parts)
+
+# ----------------------------------------------------------------------------
+# --forest: lågdetaljerad skog utanför den detaljerade (r > WORLD_R) ut till markplanets kant.
+# Varje träd är några få trianglar (kon/dubbelkon + tresidig stam). Alla träd i en
+# 100 x 100 m-ruta bakas till en OBJ som är både visual och kollision: ~100 modeller i
+# stället för tusentals, utan skuggor. Glest i grunden, med några täta bestånd och gläntor.
+# ----------------------------------------------------------------------------
+OUTER_DIR = OUT.with_name(WORLD_NAME)
+OUTER_URI = f"/workspace/worlds/{WORLD_NAME}"
+OUTER_CELL = 100.0
+OUTER_STEP = 5.0  # ett kandidatträd per 5 x 5 m, slumpat inom rutan
+OUTER_KEEP = 0.17  # andel kandidater som blir träd i den glesa skogen (~1 träd per 150 m2)
+OUTER_DENSE = [(200, 150, 35), (-260, -180, 40), (330, -300, 30), (-150, 320, 30),
+               (60, -260, 25), (-400, 250, 35), (420, 120, 30)]
+OUTER_CLEARINGS = [(280, 260, 45), (-350, 60, 40), (150, -390, 40), (-300, -380, 35)]
+OUTER_MTL = {  # namn: Kd
+    "spruce": (0.07, 0.16, 0.08), "pine": (0.15, 0.26, 0.12), "birch": (0.33, 0.48, 0.17),
+    "bark": (0.32, 0.23, 0.16), "birch_bark": (0.85, 0.84, 0.80),
+}
+
+
+class LowPoly:
+    """Trianglar per material, skrivna som en OBJ med normaler per hörn."""
+
+    def __init__(self):
+        self.v, self.vn, self.faces = [], [], {}
+
+    def vertex(self, p, n):
+        k = 1 / math.sqrt(sum(c * c for c in n))
+        self.v.append(p)
+        self.vn.append(tuple(c * k for c in n))
+        return len(self.v)
+
+    def cone(self, mat, x, y, z0, r, length, sides):
+        """Kon från z0 upp (eller, med negativ längd, ner) `length`."""
+        apex = self.vertex((x, y, z0 + length), (0, 0, 1 if length > 0 else -1))
+        a0 = rng.uniform(0, math.pi)
+        ring = [self.vertex((x + r * math.cos(a0 + 2 * math.pi * k / sides),
+                             y + r * math.sin(a0 + 2 * math.pi * k / sides), z0),
+                            (math.cos(a0 + 2 * math.pi * k / sides),
+                             math.sin(a0 + 2 * math.pi * k / sides), r / length))
+                for k in range(sides)]
+        f = self.faces.setdefault(mat, [])
+        for k in range(sides):
+            a, b = ring[k], ring[(k + 1) % sides]
+            f.append((a, b, apex) if length > 0 else (b, a, apex))
+
+    def trunk(self, mat, x, y, r, h):
+        bottom, top = [], []
+        for k in range(3):
+            a = 2 * math.pi * k / 3
+            c, s_ = math.cos(a), math.sin(a)
+            bottom.append(self.vertex((x + r * c, y + r * s_, 0), (c, s_, 0)))
+            top.append(self.vertex((x + r * c, y + r * s_, h), (c, s_, 0)))
+        f = self.faces.setdefault(mat, [])
+        for k in range(3):
+            k1 = (k + 1) % 3
+            f += [(bottom[k], bottom[k1], top[k1]), (bottom[k], top[k1], top[k])]
+
+    def tree(self, x, y):
+        roll = rng.random()
+        if roll < 0.55:  # gran: två staplade koner nästan ner till marken
+            h = rng.uniform(13, 21)
+            self.trunk("bark", x, y, 0.25, h * 0.2)
+            self.cone("spruce", x, y, h * 0.12, h * 0.19, h * 0.55, 6)
+            self.cone("spruce", x, y, h * 0.42, h * 0.13, h * 0.58, 6)
+        elif roll < 0.9:  # tall: lång stam, krona som dubbelkon högt upp
+            h = rng.uniform(14, 20)
+            self.trunk("bark", x, y, 0.22, h * 0.75)
+            self.cone("pine", x, y, h * 0.72, h * 0.16, h * 0.28, 6)
+            self.cone("pine", x, y, h * 0.72, h * 0.16, -h * 0.14, 6)
+        else:  # björk: vit stam, rundare krona
+            h = rng.uniform(9, 14)
+            self.trunk("birch_bark", x, y, 0.15, h * 0.5)
+            self.cone("birch", x, y, h * 0.6, h * 0.22, h * 0.4, 6)
+            self.cone("birch", x, y, h * 0.6, h * 0.22, -h * 0.3, 6)
+
+    def write(self, path):
+        lines = [f"mtllib {WORLD_NAME}_trees.mtl"]
+        lines += [f"v {x:.1f} {y:.1f} {z:.1f}" for x, y, z in self.v]
+        lines += [f"vn {x:.2f} {y:.2f} {z:.2f}" for x, y, z in self.vn]
+        for mat, faces in self.faces.items():
+            lines.append(f"usemtl {mat}")
+            lines += [f"f {a}//{a} {b}//{b} {c}//{c}" for a, b, c in faces]
+        path.write_text("\n".join(lines) + "\n")
+
+
+def outer_keep(x, y):
+    if any(math.hypot(x - cx, y - cy) < r for cx, cy, r in OUTER_CLEARINGS):
+        return 0.0
+    if any(math.hypot(x - cx, y - cy) < r for cx, cy, r in OUTER_DENSE):
+        return 0.95
+    # Långsamt varierande täthet, så den glesa skogen inte blir jämn
+    wave = math.sin(x / 61.0 + 1.3) * math.sin(y / 47.0 + 0.4) + 0.5 * math.sin((x + y) / 33.0)
+    return max(0.04, OUTER_KEEP * (1.0 + 0.55 * wave))
+
+
+outer_trees = 0
+if FOREST:
+    OUTER_DIR.mkdir(exist_ok=True)
+    for old_obj in OUTER_DIR.glob("outer_*.obj"):  # rutornas numrering följer layouten
+        old_obj.unlink()
+    (OUTER_DIR / f"{WORLD_NAME}_trees.mtl").write_text("".join(
+        f"newmtl {name}\nKa {r} {g} {b}\nKd {r} {g} {b}\nKs 0.02 0.02 0.02\nNs 4\n\n"
+        for name, (r, g, b) in OUTER_MTL.items()))
+    cells = {}
+    n_steps = int(2 * OUTER_HALF // OUTER_STEP)
+    for i in range(n_steps):
+        for j in range(n_steps):
+            x = -OUTER_HALF + (i + rng.uniform(0.15, 0.85)) * OUTER_STEP
+            y = -OUTER_HALF + (j + rng.uniform(0.15, 0.85)) * OUTER_STEP
+            if math.hypot(x, y) < WORLD_R + 2 or rng.random() > outer_keep(x, y):
+                continue
+            if not clear_of_road(x, y, 2.5):
+                continue
+            key = (int(x // OUTER_CELL), int(y // OUTER_CELL))
+            cells.setdefault(key, LowPoly()).tree(x, y)
+            outer_trees += 1
+    for k, key in enumerate(sorted(cells)):
+        name = f"outer_{k}.obj"
+        cells[key].write(OUTER_DIR / name)
+        uri = f"{OUTER_URI}/{name}"
+        m = Model(f"outer_forest_{k}")
+        m.parts.append(f'<visual name="visual"><geometry><mesh><uri>{uri}</uri></mesh></geometry>'
+                       f"<cast_shadows>false</cast_shadows></visual>")
+        m.parts.append(f'<collision name="collision"><geometry><mesh><uri>{uri}</uri></mesh>'
+                       f"</geometry></collision>")
+        m.n = 1
+        models.append(m)
 
 # ----------------------------------------------------------------------------
 # Markvegetation: blåbärsris, granitblock, fallna stockar
@@ -575,7 +824,7 @@ HEADER = """<?xml version="1.0" ?>
   Träden läses från /workspace/worlds/trees (repot monterat i containern), resten är SDF-primitiver.
 -->
 <sdf version="1.11">
-  <world name="hive_base">
+  <world name="{world}">
     <physics name="1ms" type="ignored">
       <max_step_size>0.001</max_step_size>
       <real_time_factor>1.0</real_time_factor>
@@ -597,15 +846,15 @@ HEADER = """<?xml version="1.0" ?>
     </plugin>
 
     <scene>
-      <ambient>{AMBIENT}</ambient>
+      <ambient>0.55 0.58 0.6</ambient>
       <background>0.62 0.72 0.82</background>
       <sky></sky>
-      <shadows>{SHADOWS}</shadows>
+      <shadows>true</shadows>
     </scene>
 
     <!-- Låg nordisk sol -->
     <light type="directional" name="sun">
-      <cast_shadows>{SHADOWS}</cast_shadows>
+      <cast_shadows>true</cast_shadows>
       <pose>0 0 50 0 0 0</pose>
       <diffuse>1 0.95 0.85 1</diffuse>
       <specular>0.3 0.3 0.3 1</specular>
@@ -626,5 +875,13 @@ FOOTER = """
 </sdf>
 """
 
-OUT.write_text(HEADER.replace("{AMBIENT}", AMBIENT).replace("{SHADOWS}", str(SHADOWS).lower()) + "".join(m.sdf() for m in models) + FOOTER)
-print(f"Wrote {OUT} ({placed} trees, {sum(m.n for m in models)} parts)")
+header = HEADER.replace("{world}", WORLD_NAME)
+if FOREST:
+    header = header.replace(
+        "Militärt tältläger i svensk barrskog: fem tält 20, grusväg, Bv 206 och Tgb 40.",
+        "hive_base med glesare skog, ett tätt bestånd, en skogsväg, en sjö och lågdetaljerad\n"
+        "  skog ut till 500 m (worlds/hive_forest/). Genereras med --forest.").replace(
+        "python3 worlds/generate_hive_base.py)", "python3 worlds/generate_hive_base.py --forest)")
+OUT.write_text(header + "".join(m.sdf() for m in models) + FOOTER)
+extra = f", {outer_trees} low-detail trees in {OUTER_DIR}" if FOREST else ""
+print(f"Wrote {OUT} ({placed - removed} trees, {sum(m.n for m in models)} parts{extra})")

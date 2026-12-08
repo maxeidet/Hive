@@ -212,7 +212,9 @@
         <div style="flex:0 0 130px"><select id="b-cmd"></select></div>
         <div><input type="text" id="b-args" placeholder="args, e.g. 3"></div>
       </div>
-      <div class="buttons"><button class="primary" id="b-run">Run</button></div>
+      <div class="buttons"><button class="primary" id="b-run">Run</button>
+        <button id="b-daep" title="mount-backend.sh build-daep: compiles the 3D mapping planner (about a minute). Stop the exploration first">Build DAEP</button>
+        <button id="b-mapping" title="Starts everything for 3D mapping: the operator UI, explorenode, the RViz 3D map and RViz with drone 0's camera (and builds DAEP first if it is missing). Needs drone 0 with a depth camera. The drone flies only when you send an area from the operator UI">Run mapping</button></div>
     </div>
 
     <div class="card">
@@ -422,8 +424,82 @@ async function openOperatorUi(status) {
   else if (uiWindow) { uiWindow.close(); uiWindow = null; }
 }
 
+// Run mapping: what it is doing now, shown on its button ('' when it is not starting anything)
+let mappingStep = '';
+
+function setMappingStep(text) {
+  mappingStep = text;
+  if (lastStatus) renderViews(lastStatus);
+}
+
+async function jobText(job) {
+  const log = await api(`/api/jobs/${job.id}/log?since=0`);
+  return log.lines.map(l => l[1]).join('\n') + '\n' + log.partial;
+}
+
+// Waits until ready() is true (returns true), or the job ends or 5 minutes pass (false).
+async function waitForJob(job, ready) {
+  for (const end = Date.now() + 300000; Date.now() < end;) {
+    if (await ready()) return true;
+    const now = jobs.find(j => j.id === job.id);
+    if (!now || !now.running) return false;
+    await new Promise(done => setTimeout(done, 1000));
+    await refreshStatus();
+  }
+  return false;
+}
+
+async function startExploreNode() {
+  if (backendJob('explorenode')) return {ok: true, text: ''};  // already runs
+  const job = await runJob({kind: 'backend', command: 'explorenode', args: ''});
+  if (!job) return {ok: false, text: ''};
+  const ok = await waitForJob(job, async () => (await jobText(job)).includes('Waiting for areas'));
+  return {ok, text: await jobText(job).catch(() => '')};
+}
+
+// One after the other: each command builds swarm_backend first, and two builds at the same
+// time would be in each other's way.
+async function runMapping() {
+  if (mappingStep) return;
+  try {
+    const opening = openOperatorUi(lastStatus);  // first: the browser only lets a click open a tab
+    setMappingStep('Starting operator UI…');
+    await opening;
+    if (!lastStatus.operator_ui) {
+      const ui = backendJob('ui');
+      if (!ui || !await waitForJob(ui, () => lastStatus.operator_ui))
+        throw new Error('The operator UI did not start: see its job tab.');
+    }
+    setMappingStep('Starting explorenode…');
+    let node = await startExploreNode();
+    if (!node.ok && node.text.includes('DAEP is not built')) {
+      setMappingStep('Building DAEP…');
+      const build = backendJob('build-daep') || await runJob({kind: 'backend', command: 'build-daep', args: ''});
+      if (!build || !await waitForJob(build, async () => (await jobText(build)).includes('DAEP is built')))
+        throw new Error('DAEP did not build: see its job tab.');
+      setMappingStep('Starting explorenode…');
+      node = await startExploreNode();
+    }
+    if (!node.ok) throw new Error('explorenode did not start: see its job tab.');
+    if (!backendJob('mapview')) {
+      setMappingStep('Opening 3D map…');
+      const map = await runJob({kind: 'backend', command: 'mapview', args: ''}, false);
+      // Printed once its build is done, just before RViz starts
+      if (!map || !await waitForJob(map, async () => (await jobText(map)).includes('Blocks appear')))
+        throw new Error('The 3D map did not open: see its job tab.');
+    }
+    if (!backendJob('view', 0)) {
+      setMappingStep('Opening camera…');
+      await runJob({kind: 'backend', command: 'view', args: '0'}, false);
+    }
+  } catch (e) { showError(e.message); }
+  finally { setMappingStep(''); }
+}
+
 function renderViews(s) {
   const box = $('views-box'), views = $('views');
+  $('b-mapping').textContent = mappingStep || 'Run mapping';
+  $('b-mapping').disabled = !s.gazebo || !!mappingStep;
   box.style.display = s.container ? '' : 'none';
   if (!s.container) return;
   views.textContent = '';
@@ -444,6 +520,12 @@ function renderViews(s) {
            `Drone ${d.id} (${d.model}): ${d.cameras.join(', ')}. ` + (job ? 'Show its job' : 'Opens RViz on the GUI display (mount-backend.sh view ' + d.id + ')'),
            !!job, () => job ? selectJob(job.id) : runJob({kind: 'backend', command: 'view', args: String(d.id)}, false));
   }
+  const mapJob = backendJob('mapview');
+  button(mapJob ? 'RViz 3D map: open' : 'RViz 3D map',
+         mapJob ? 'Show its job' : 'Opens RViz with the blocks of the running DAEP mapping (mount-backend.sh mapview)',
+         !!mapJob, () => mapJob ? selectJob(mapJob.id) : runJob({kind: 'backend', command: 'mapview', args: ''}, false));
+  const daepJob = backendJob('build-daep');
+  $('b-daep').textContent = daepJob ? 'Building DAEP…' : 'Build DAEP';
   $('views-note').textContent = !s.gazebo ? 'RViz buttons appear when Gazebo is up.'
     : (s.cameras || []).length ? '' : 'No drone with a camera in Gazebo yet (spawn camera, or a gimbal drone).';
   if (uiWindow && s.operator_ui) { uiWindow.location = operatorUiUrl(); uiWindow = null; }
@@ -801,6 +883,11 @@ $('stop-container').onclick = async () => {
   if (j) try { await api(`/api/jobs/${j.id}/stop`, {}); await refreshStatus(); } catch (e) { showError(e.message); }
 };
 $('b-run').onclick = () => runJob({kind: 'backend', command: $('b-cmd').value, args: $('b-args').value});
+$('b-daep').onclick = () => {
+  const j = backendJob('build-daep');
+  if (j) selectJob(j.id); else runJob({kind: 'backend', command: 'build-daep', args: ''});
+};
+$('b-mapping').onclick = runMapping;
 $('s-run').onclick = () => runJob({kind: 'scenario', name: $('s-name').value, sim: $('s-sim').checked, args: $('s-args').value});
 $('job-stop').onclick = async () => {
   try { await api(`/api/jobs/${current}/stop`, {}); await refreshStatus(); } catch (e) { showError(e.message); }

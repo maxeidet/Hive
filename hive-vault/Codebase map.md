@@ -53,6 +53,12 @@ swarm_backend/
 ├── config.py                  Swarm configuration, loaded from config/swarm.yaml
 ├── runner.py                  Helpers for writing flight sequences as plain top-to-bottom code
 ├── shell.py                   Interactive Python shell for flying the swarm by hand while watching Gazebo
+├── mapping.py                 3D map (OctoMap) from a drone's depth camera or lidar (`mount-backend.sh map`, see [[3D mapping plan]])
+├── octomap_snapshot.py        The scanned OctoMap drawn as the operator UI's background map (`mount-backend.sh scanmap`)
+├── explore/                   3D mapping with LiU's DAEP planner, which lives outside Hive (`mount-backend.sh explore`)
+│   ├── daep_bridge.py         Flies DAEP's goals with a PX4 drone and lands when the exploration is completed
+│   ├── goal_follower.py       The bridge's goal following and ENU/NED conversions, without ROS
+│   └── save_map.py            Saves the map as data/map.bt when the exploration is completed
 ├── px4/
 │   ├── drone.py               What a drone exposes to the rest of the backend
 │   ├── messages.py            Builders for the PX4 messages the backend sends, so no other module fills in f…
@@ -127,7 +133,8 @@ swarm_backend/
 │   ├── operator_ui.py         Operator UI (`mount-backend.sh ui`): a web page that shows where the drones ar…
 │   └── patrol_node.py         One defender on the arc (`mount-backend.sh patrol ID`): takes off, flies to it…
 ├── ui/
-│   └── model.py               What the operator UI shows and sets, as plain data. No ROS, so it can be teste…
+│   ├── model.py               What the operator UI shows and sets, as plain data. No ROS, so it can be teste…
+│   └── preview.py             Offline preview of the operator UI with made-up drones, no ROS
 ├── sim/                       The simulated world: the fast stand-in for PX4, Gazebo's true poses, birds, th…
 │   ├── birds.py               Birds in Gazebo: distractors for the detector, and for training images (`mount…
 │   ├── fast_sim.py            A fast stand-in for PX4 in Gazebo: for closed-loop unit tests and for running …
@@ -164,6 +171,8 @@ Dependencies only point downwards: `nodes` / `scenarios` / `shell` / `tests` →
 | `patrol_node` | `nodes/patrol_node.py` |
 | `operator_ui` | `nodes/operator_ui.py` |
 | `hivemind_node` | `nodes/hivemind_node.py` |
+| `daep_bridge` | `explore/daep_bridge.py` |
+| `save_map` | `explore/save_map.py` |
 
 ### Conventions
 

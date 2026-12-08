@@ -72,7 +72,8 @@ STOP_GRACE_S = 15.0  # after Ctrl-C: wait this long, then SIGINT/SIGTERM/SIGKILL
 STATUS_POLL_S = 2.0  # container, Gazebo, drones, operator UI
 CAMERA_POLL_S = 6.0  # which drones have a camera (gz topic -l is slow)
 
-MODELS = ['gz_x500', 'gz_x500_mono_cam', 'gz_x500_depth', 'gz_x500_lidar_2d',
+MODELS = ['gz_x500', 'gz_x500_mono_cam', 'gz_x500_depth', 'gz_x500_depth_down', 'gz_x500_lidar_360',
+          'gz_x500_lidar_2d',
           'gz_x500_lidar_front', 'gz_x500_lidar_down', 'gz_x500_flow', 'gz_x500_vision',
           'gz_x500_gimbal']
 BUNDLED_WORLDS = ['baylands', 'default', 'forest', 'ridge', 'walls', 'lawn', 'windy', 'aruco',
@@ -81,7 +82,7 @@ BUNDLED_WORLDS = ['baylands', 'default', 'forest', 'ridge', 'walls', 'lawn', 'wi
 # mount-backend.sh commands the page may run (see its header for what each does)
 BACKEND_COMMANDS = ['shell', 'spawn', 'restart', 'ui', 'mapsnap', 'view', 'fakedetect',
                     'basestation', 'patrol', 'detect', 'attack', 'bird', 'snap', 'predict',
-                    'gendata']
+                    'gendata', 'explorenode', 'build-daep', 'mapview']
 # The config every scenario of this page flies (inside the container). The operator UI
 # gets it too, so it lists their drones (0-4) and shows drone 4 as the hostile.
 SURVEILLANCE_CONFIG = '/workspace/ros2_ws/src/swarm_backend/scenarios/surveillance.yaml'
@@ -114,7 +115,7 @@ NOVNC_URL_RE = re.compile(r'(http://localhost:\d+/vnc\.html)')
 PX4_INSTANCE_RE = re.compile(r'px4(?:-gazebo)? -i (\d+)')
 CAMERA_TOPIC_RE = re.compile(r'^/world/[^/]+/model/(?P<model>[^/\n]+)_(?P<id>\d+)/link/[^/\n]+'
                              r'/sensor/(?P<sensor>[^/\n]+)/image$', re.M)
-DEPTH_MODEL_RE = re.compile(r'^/world/[^/]+/model/x500_depth_(?P<id>\d+)/', re.M)
+DEPTH_MODEL_RE = re.compile(r'^/world/[^/]+/model/(?P<model>x500_depth(?:_down)?)_(?P<id>\d+)/', re.M)
 NVIDIA_PROC_RE = re.compile(r'^\|\s+\d+\s+\S+\s+\S+\s+(\d+)\s+([CG+]+)\s+(\S+)')
 
 
@@ -672,7 +673,7 @@ def camera_drones(gz_topics: str) -> list[dict]:
             drone['cameras'].append(m['sensor'])
     if re.search(r'^/depth_camera$', gz_topics, re.M):  # OakD-Lite: one topic for every x500_depth
         for m in DEPTH_MODEL_RE.finditer(gz_topics):
-            drone = cams.setdefault(int(m['id']), {'id': int(m['id']), 'model': 'x500_depth', 'cameras': []})
+            drone = cams.setdefault(int(m['id']), {'id': int(m['id']), 'model': m['model'], 'cameras': []})
             if 'depth_camera' not in drone['cameras']:
                 drone['cameras'].append('depth_camera')
     return [cams[i] for i in sorted(cams)]

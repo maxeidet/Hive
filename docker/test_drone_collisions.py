@@ -127,3 +127,10 @@ def test_running_it_again_gives_the_same_models(tmp_path):
     first = {p: p.read_text() for p in m.rglob('*') if p.is_file()}
     dc.main([str(m)])
     assert {p: p.read_text() for p in m.rglob('*') if p.is_file()} == first
+
+
+def test_search_camera_hfov_is_set_also_where_there_is_none():
+    for camera in ('<camera><horizontal_fov>2.0</horizontal_fov></camera>', ''):
+        text = f'<sdf><model name="g"><sensor name="c" type="camera">{camera}</sensor></model></sdf>'
+        root = ET.fromstring(dc.with_camera_hfov(text, dc.SEARCH_HFOV))
+        assert float(root.findtext('.//horizontal_fov')) == dc.SEARCH_HFOV

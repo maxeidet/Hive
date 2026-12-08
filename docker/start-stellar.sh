@@ -165,13 +165,22 @@ docker build -t hive-px4-vnc .
 
 docker rm -f px4-gazebo-vnc >/dev/null 2>&1 || true
 
+CRASH_LOG_PID=""
 cleanup() {
+  [ -n "$CRASH_LOG_PID" ] && kill "$CRASH_LOG_PID" 2>/dev/null || true
   echo ""
   echo "Stopping container..."
   docker rm -f px4-gazebo-vnc >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+
+# Memory and GPU log on disk, to see afterwards why the computer froze (crash_log.py).
+if [ "$(uname -s)" = "Linux" ]; then
+  python3 crash_log.py --parent $$ </dev/null &
+  CRASH_LOG_PID=$!
+  echo "Crash log: ${REPO_ROOT}/runs/crashlog/ (newest file)"
+fi
 
 # Classic VNC auth only uses the first 8 characters. Exported and passed with
 # `-e VNC_PASSWORD` (no value) so it never shows up in the process list.
@@ -197,15 +206,19 @@ if [ "$USE_GPU" = "1" ]; then
   GPU_ARGS=(--device nvidia.com/gpu=all)
 fi
 
-# Large generated data (gendata --out /scratch/$USER/...) lives on /scratch, not in the repo:
-# mount the user's own folder at the same path, if it exists.
-SCRATCH_ARGS=()
-if [ -d "/scratch/${USER}" ]; then
-  SCRATCH_ARGS=(-v "/scratch/${USER}:/scratch/${USER}")
+# RAM limit for the whole container, so a program that eats all memory is killed by the
+# kernel instead of freezing the computer. Default: 60% of this computer's RAM, no swap.
+# Change it with e.g. HIVE_MEM_LIMIT=30g. macOS: Docker Desktop's VM already has a limit.
+MEM_ARGS=()
+if [ "$(uname -s)" = "Linux" ]; then
+  MEM_LIMIT="${HIVE_MEM_LIMIT:-$(awk '/^MemTotal:/ {print int($2 * 0.6 / 1024)}' /proc/meminfo)m}"
+  MEM_ARGS=(--memory "$MEM_LIMIT" --memory-swap "$MEM_LIMIT")
+  echo "RAM limit for the container: ${MEM_LIMIT}"
 fi
 
 if ! docker run -d --rm --name px4-gazebo-vnc \
-    "${PORT_ARGS[@]}" "${GUI_ARGS[@]}" "${GPU_ARGS[@]}" "${SCRATCH_ARGS[@]}" \
+    "${MEM_ARGS[@]}" \
+    "${PORT_ARGS[@]}" "${GUI_ARGS[@]}" "${GPU_ARGS[@]}" \
     -e VNC_PASSWORD \
     -v "${REPO_ROOT}":/workspace \
     hive-px4-vnc MicroXRCEAgent udp4 -p 8888 >/dev/null; then
@@ -261,5 +274,5 @@ if [ "$DRONE0" = "0" ]; then
     exec tail -n +1 -F /tmp/gz_server.log 2>/dev/null"
 else
   echo "Starting PX4 + Gazebo (model: ${MODEL}, world: ${WORLD}). Ctrl+C or 'shutdown' stops everything."
-  docker exec -it px4-gazebo-vnc bash -c "cp /workspace/worlds/*.sdf /opt/px4-gazebo/share/gz/worlds/ 2>/dev/null || true; export ${HEADLESS_ENV}PX4_GZ_WORLD=${WORLD} PX4_SIM_MODEL=${MODEL} PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0; /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0"
+  docker exec -it px4-gazebo-vnc bash -c "cp /workspace/worlds/*.sdf /opt/px4-gazebo/share/gz/worlds/ 2>/dev/null || true; /workspace/docker/drone-models.sh || exit 1; ls /opt/px4-gazebo/etc/init.d-posix/airframes/*_${MODEL} >/dev/null 2>&1 || export PX4_SYS_AUTOSTART=\$(cat /workspace/worlds/models/${MODEL#gz_}/airframe 2>/dev/null || echo 4001); export ${HEADLESS_ENV}PX4_GZ_WORLD=${WORLD} PX4_SIM_MODEL=${MODEL} PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0; /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0"
 fi
