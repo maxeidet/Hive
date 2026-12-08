@@ -62,9 +62,14 @@ MODELS_DIR = REPO / 'models'  # not in git; the YOLO detector loads the newest m
 # team's live tests use: the detector takes the NEWEST .onnx, so fetching more models
 # would silently change which one runs.
 RELEASES_URL = 'https://github.com/maxeidet/Hive/releases/download'
+#WEIGHTS = [
+#    # (release tag, file, folder under models/)
+#    ('model-gazebo-only', 'yolo26n-gazebo-only-1280.onnx', 'yolo26n-gazebo-only'),
+#]
+
 WEIGHTS = [
     # (release tag, file, folder under models/)
-    ('model-gazebo-only', 'yolo26n-gazebo-only-1280.onnx', 'yolo26n-gazebo-only'),
+    ('model-shadow', 'yolo26n-shadow-1280.onnx', 'yolo26n-shadow'),
 ]
 
 MAX_LINES = 5000  # log lines kept per job
