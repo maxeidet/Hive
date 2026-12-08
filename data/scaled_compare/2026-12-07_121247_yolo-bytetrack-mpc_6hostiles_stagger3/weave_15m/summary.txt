@@ -1,0 +1,14 @@
+yolo-bytetrack-mpc on the half circle, weave path (±15 m, 60 m): MPC, detector, base station: 54 runs
+aspect speed runs   hit  succ  lock   t_hit [s]  t_lock [s] base@hit min base min miss  outcomes
+------------------------------------------------------------------------------------------------
+     0   4.0   54    96    89    65  17.5+-10.0    9.5+-5.9    148.9    146.3      1.5  hit=52 reached base=2
+rates in %; t_hit, t_lock from first detection (mean +- sd); base@hit, min base, min miss in m (median)
+
+  54 runs; a defender was sent in 54; outcomes: hit 52, reached base 2, lost 0, timeout 0
+  9 waves (each hostile is one run above); base defended (every hostile hit outside the goal radius) in 4/9
+
+  altitude runs hits detected detect 3-D [m] horizontal  height
+  (first detection by any defender: true distance to the hostile, median)
+      30 m   18   17   18/18            68.8       68.5    -9.7
+      40 m   18   17   18/18            72.7       72.7     0.0
+      50 m   18   18   18/18            61.8       61.4     9.9
