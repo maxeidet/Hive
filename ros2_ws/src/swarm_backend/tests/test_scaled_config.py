@@ -69,11 +69,17 @@ def test_everything_but_the_drones_and_the_arc_is_surveillance_yaml(config):
     base = load_config(SURVEILLANCE)
     same = lambda a, b, *skip: {k: v for k, v in vars(a).items() if k not in skip} == {  # noqa: E731
         k: v for k, v in vars(b).items() if k not in skip}
-    assert same(config.surveillance, base.surveillance, 'drone_ids', 'arc_deg', 'face_outward')
+    assert same(config.surveillance, base.surveillance,
+                'drone_ids', 'arc_deg', 'face_outward', 'reserve', 'resweep_delay_s')
     assert same(config.attack, base.attack, 'target_id', 'target_ids')
     assert config.intercept == base.intercept
     assert config.detect == base.detect
     assert not base.surveillance.face_outward  # the arc keeps facing the threat
+
+
+def test_scaled_uses_no_reserve_and_zero_resweep_delay(config):
+    assert config.surveillance.reserve == 0
+    assert config.surveillance.resweep_delay_s == 0.0
 
 
 def test_the_defenders_render_only_the_images_the_detectors_take(config):

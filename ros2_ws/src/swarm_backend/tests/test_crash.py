@@ -106,9 +106,9 @@ def test_a_lost_defender_is_back_on_patrol_after_a_respawn():
     orders = d.on_event(EventMsg(3, 'respawned'), 30.0)
     assert d.station.drones[3].mode is Mode.PATROL
     assert orders == [  # the arc shared by three again, drone 3 sweeping at once
-        Order(1, Mode.PATROL, None, (-45.0, -15.0), True),
-        Order(2, Mode.PATROL, None, (-15.0, 15.0), True),
-        Order(3, Mode.PATROL, None, (15.0, 45.0), True)]
+        Order(1, Mode.PATROL, None, (-45.0, -15.0), False),
+        Order(2, Mode.PATROL, None, (-15.0, 15.0), False),
+        Order(3, Mode.PATROL, None, (15.0, 45.0), False)]
 
 
 def test_a_respawned_attacker_drops_its_target():

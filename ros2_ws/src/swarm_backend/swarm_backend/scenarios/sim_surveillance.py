@@ -19,10 +19,13 @@ from swarm_backend.detect.scenario import HOSTILE_ID
 from swarm_backend.sim.fast_sim import SimDrone
 from swarm_backend.intercept.attack import DetectionInbox
 from swarm_backend.intercept.detection import REALISTIC, FakeDetector
+from swarm_backend.detect.live import (
+    DEFAULT_TRACKS_RATE_HZ, MIN_RANGE_STD_M, RANGE_STD_FRAC, TargetLock)
+from swarm_backend.swarm.base_station import Mode
 from swarm_backend.swarm.dispatcher import Dispatcher
 from swarm_backend.intercept.mpc_attack import make_attack
 from swarm_backend.swarm.patrol import STALE_DETECTION_S, PatrolAction
-from swarm_backend.swarm.messages import EventMsg
+from swarm_backend.swarm.messages import EventMsg, TrackObservation, TracksMsg
 from swarm_backend.scenarios.surveillance import SurveillanceWorld
 
 STEP_S = 0.05  # 20 Hz: the detectors' image rate
@@ -57,6 +60,20 @@ class SimDefender:
         self.inbox = inbox
         self.patrol = patrol
         self.detector = detector
+        self.lock = TargetLock()
+        self.track_detectors: dict[int, FakeDetector] = {}
+        self.last_tracks = -math.inf
+
+
+class _SimTrack:
+    """Minimal track object matching what TargetLock reads."""
+    def __init__(self, track_id: int, found, direction):
+        self.id = track_id
+        self.confirmed = True
+        self.detection = self
+        self.score = 1.0
+        self.found = found
+        self.direction = direction
 
 
 class SimSurveillance(SurveillanceWorld):
@@ -84,10 +101,13 @@ class SimSurveillance(SurveillanceWorld):
             inbox = DetectionInbox()
             patrol = PatrolAction(
                 drone, inbox, self.attack_config, self.surv, slot, self.clock,
-                make_attack=self._attack_maker(drone, inbox))
+                make_attack=self._attack_maker(drone, inbox),
+                report_tracks=True)
             detector = FakeDetector(replace(a, seed=a.seed + i), self.camera)
             self.patrols[i] = SimDefender(drone, inbox, patrol, detector)
-        self.station = Dispatcher(self.surv, lambda level, text: getattr(self.log, level)(text))
+        self.station = Dispatcher(
+            self.surv, lambda level, text: getattr(self.log, level)(text),
+            defender_speed_mps=self.attack_config.max_speed)
         for h in self.hostile_ids:
             drone = SimDrone(h, swarm_config.drone(h).spawn_ned)
             drone.connected = drone.preflight_ok = True
@@ -140,6 +160,9 @@ class SimSurveillance(SurveillanceWorld):
             for s in d.patrol.take_sightings():
                 self.note_sighting(now, i)
                 self._deliver(self.station.on_sighting(s, now))
+            for t in d.patrol.take_tracks():
+                self.note_sighting(now, i)
+                self._deliver(self.station.on_tracks(t, now))
             for e in d.patrol.take_events():
                 self.log.info(f'drone {i}: {e.kind}')
                 self._deliver(self.station.on_event(e, now))
@@ -156,6 +179,12 @@ class SimSurveillance(SurveillanceWorld):
         if now >= self._next_tick:
             self._next_tick = now + 1.0 / TICK_HZ
             self._deliver(self.station.tick(now))
+            for i, d in self.patrols.items():
+                order = self.station.orders.get(i)
+                if order is not None and order.mode is Mode.ENGAGE and d.patrol.mode is Mode.ENGAGE:
+                    d.patrol.apply(order)
+                    d.lock.set_assignment(order.target_id, order.target_position,
+                                          order.target_velocity, order.track_id, order.stamp)
 
         self.time = now + STEP_S
         for d in self.patrols.values():
@@ -175,6 +204,11 @@ class SimSurveillance(SurveillanceWorld):
             if d is not None:
                 before = d.patrol.mode
                 d.patrol.apply(order)
+                if order.mode is Mode.ENGAGE:
+                    d.lock.set_assignment(order.target_id, order.target_position,
+                                          order.target_velocity, order.track_id, order.stamp)
+                else:
+                    d.lock.clear_assignment()
                 if d.patrol.mode is not before:
                     self.log.info(f'drone {order.drone_id}: {d.patrol.mode.value.upper()}')
 
@@ -197,18 +231,61 @@ class SimSurveillance(SurveillanceWorld):
 
     def _look(self, drone_id: int, d: SimDefender, now: float) -> None:
         detector = d.detector
+        # Drop detectors for hostiles no longer in the air so streaks reset if reused.
+        for h in [h for h in d.track_detectors if h not in self.present]:
+            del d.track_detectors[h]
+        for h in self.present:
+            if h not in d.track_detectors:
+                d.track_detectors[h] = FakeDetector(
+                    replace(self.detector_config, seed=self.detector_config.seed + drone_id * 100 + h),
+                    self.camera)
+        camera = self.camera_pose(d.drone)
         if detector.wants_image(now):
-            camera = self.camera_pose(d.drone)
             hostile = self._nearest_hostile(camera)
             detector.observe(now, camera, hostile)
             if self.options.record:
                 self._records[self.index[drone_id]].append(
                     self._record(now, camera, hostile, detector))
+        for h, det_h in d.track_detectors.items():
+            if det_h.wants_image(now):
+                det_h.observe(now, camera, self.hostiles[h].position)
+
         for stamp, found in detector.due(now):
+            pass  # inbox is fed via TargetLock over per-hostile detections below
+
+        sim_tracks = []
+        obs = []
+        track_stamp = now
+        for h, det_h in d.track_detectors.items():
+            due = det_h.due(now)
+            if not due:
+                continue
+            stamp, found = due[-1]
+            track_stamp = stamp
             if d.patrol.is_friendly(found.position, now):
                 continue
-            d.inbox.put_position(found.position, stamp, now)
-            d.inbox.put_offset(found.offset, stamp, now)
+            rng = math.hypot(*found.position)
+            if rng > 1e-6:
+                direction = tuple(c / rng for c in found.position)
+                sim_tracks.append(_SimTrack(h, found, direction))
+                obs.append(TrackObservation(
+                    track_id=h, direction=direction, range_m=rng,
+                    range_std_m=max(MIN_RANGE_STD_M, RANGE_STD_FRAC * rng), confirmed=True))
+
+        if sim_tracks:
+            locked = d.lock.update(sim_tracks, track_stamp,
+                                   lambda t, pred: None if pred else t.direction,
+                                   own_position=tuple(d.drone.position))
+            if locked is not None:
+                d.inbox.put_position(locked.found.position, track_stamp, now)
+                d.inbox.put_offset(locked.found.offset, track_stamp, now)
+        else:
+            d.lock.update([], now, lambda t, pred: None, own_position=tuple(d.drone.position))
+
+        if obs and track_stamp - d.last_tracks >= 1.0 / DEFAULT_TRACKS_RATE_HZ - 1e-6:
+            d.last_tracks = track_stamp
+            d.patrol.observe_tracks(
+                TracksMsg(drone_id, track_stamp, tuple(obs), origin=tuple(d.drone.position)), now)
 
     def _record(self, now: float, camera: dict, hostile, detector: FakeDetector) -> dict:
         """A detector record as detect/live.py --record writes it: the confirmed track is

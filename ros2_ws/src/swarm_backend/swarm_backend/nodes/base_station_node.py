@@ -37,10 +37,12 @@ class BaseStationNode:
         self._last_now = 0.0
         self.log = node.get_logger()
         self.config = config.surveillance
-        self.dispatcher = Dispatcher(self.config, self._log)
+        self.dispatcher = Dispatcher(
+            self.config, self._log, defender_speed_mps=config.attack.max_speed)
         self._last_sent = 0.0
         self._publisher = node.create_publisher(String, msgs.ASSIGNMENT_TOPIC, 10)
         node.create_subscription(String, msgs.SIGHTING_TOPIC, self._on_sighting, 10)
+        node.create_subscription(String, msgs.TRACKS_TOPIC, self._on_tracks, 10)
         node.create_subscription(String, msgs.STATUS_TOPIC, self._on_status, 10)
         node.create_subscription(String, msgs.EVENT_TOPIC, self._on_event, 10)
         node.create_timer(1.0 / TICK_HZ, self._tick)
@@ -77,6 +79,9 @@ class BaseStationNode:
 
     def _on_sighting(self, msg) -> None:
         self._publish(self.dispatcher.on_sighting(msgs.decode_sighting(msg.data), self.now()))
+
+    def _on_tracks(self, msg) -> None:
+        self._publish(self.dispatcher.on_tracks(msgs.decode_tracks(msg.data), self.now()))
 
     def _on_status(self, msg) -> None:
         self._publish(self.dispatcher.on_status(msgs.decode_status(msg.data), self.now()))

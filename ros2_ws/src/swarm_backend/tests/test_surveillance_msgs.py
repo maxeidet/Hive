@@ -13,6 +13,17 @@ def test_messages_round_trip():
     assert m.decode_status(m.encode_status(st)) == st
     st = m.StatusMsg(3, Mode.PATROL, 60.0, (60.0, 0.0, -20.0))
     assert m.decode_status(m.encode_status(st)) == st
+    tr = m.TracksMsg(
+        drone_id=2, stamp=12.5,
+        tracks=(
+            m.TrackObservation(5, (0.8, 0.6, 0.0), 120.0, 36.0, True),
+            m.TrackObservation(7, (0.9, -0.4, 0.1), 85.0, 25.5, True),
+        ),
+        origin=(60.0, 0.0, -40.0),
+    )
+    assert m.decode_tracks(m.encode_tracks(tr)) == tr
+    tr_no_origin = m.TracksMsg(drone_id=2, stamp=13.0, tracks=())
+    assert m.decode_tracks(m.encode_tracks(tr_no_origin)) == tr_no_origin
     for kind in m.EVENT_KINDS:
         e = m.EventMsg(1, kind)
         assert m.decode_event(m.encode_event(e)) == e
@@ -24,6 +35,8 @@ def test_messages_round_trip():
     Order(1, Mode.PATROL, sector=(-45.0, 0.0), may_start=True),
     Order(2, Mode.PATROL),
     Order(3, Mode.ENGAGE, 'T4'),
+    Order(3, Mode.ENGAGE, 'T4', target_position=(120.0, -30.0, -40.0),
+          target_velocity=(-4.0, 1.0, 0.0), track_id=9, stamp=15.25),
     Order(1, Mode.RETURN)])
 def test_orders_round_trip(order):
     assert m.decode_order(m.encode_order(order)) == order

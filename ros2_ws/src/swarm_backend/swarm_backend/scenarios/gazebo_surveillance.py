@@ -277,6 +277,7 @@ class GazeboSurveillance(SurveillanceWorld):
 
         self._events = node.create_publisher(String, msgs.EVENT_TOPIC, 10)
         node.create_subscription(String, msgs.SIGHTING_TOPIC, self._on_sighting, 10)
+        node.create_subscription(String, msgs.TRACKS_TOPIC, self._on_tracks, 10)
         node.create_timer(1.0 / swarm_config.rate_hz, self._on_timer)
 
     # --- callbacks ------------------------------------------------------------
@@ -303,6 +304,11 @@ class GazeboSurveillance(SurveillanceWorld):
         now = self.clock()
         if now is not None:
             self.note_sighting(now, msgs.decode_sighting(msg.data).drone_id)
+
+    def _on_tracks(self, msg) -> None:
+        now = self.clock()
+        if now is not None:
+            self.note_sighting(now, msgs.decode_tracks(msg.data).drone_id)
 
     # --- the backend ----------------------------------------------------------
 

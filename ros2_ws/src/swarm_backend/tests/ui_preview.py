@@ -228,13 +228,12 @@ class Preview:
         flies back to its slot (and may start again once there)."""
         engaged = [d for d in defenders if d.patrol.mode is Mode.ENGAGE]
         for d in defenders:
-            if d.patrol.mode is Mode.ENGAGE and (d.patrol._lost_sent or d is not engaged[0]):
+            sightings = d.patrol.take_sightings()
+            if d.patrol.mode is Mode.ENGAGE and d.patrol._lost_sent:
                 d.patrol.apply(Order(d.drone.id, Mode.RETURN))
-            elif d.patrol.mode is Mode.PATROL:
-                may_start = not engaged
-                if d.patrol.may_start != may_start:
-                    d.patrol.apply(Order(d.drone.id, Mode.PATROL, sector=d.sector,
-                                         may_start=may_start))
+            elif d.patrol.mode is Mode.PATROL and not engaged and sightings:
+                d.patrol.apply(Order(d.drone.id, Mode.ENGAGE, 'T1'))
+                engaged.append(d)
 
     def _publish(self, defenders, hostile, hostile_v, t) -> None:
         views = [d.view(t) for d in defenders]
