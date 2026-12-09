@@ -1,0 +1,14 @@
+Baseline on the half circle, weave path (±15 m, 60 m): pure pursuit, detector, base station: 54 runs
+aspect speed runs   hit  succ  lock   t_hit [s]  t_lock [s] base@hit min base min miss  outcomes
+------------------------------------------------------------------------------------------------
+     0   4.0   54     2     0     4   40.5+-0.0   8.8+-10.3     48.9      0.4      8.7  hit=1 reached base=53
+rates in %; t_hit, t_lock from first detection (mean +- sd); base@hit, min base, min miss in m (median)
+
+  54 runs; a defender was sent in 36; outcomes: hit 1, reached base 53, lost 0, timeout 0
+  9 waves (each hostile is one run above); base defended (every hostile hit outside the goal radius) in 0/9
+
+  altitude runs hits detected detect 3-D [m] horizontal  height
+  (first detection by any defender: true distance to the hostile, median)
+      30 m   18    0    0/18               -          -       -
+      40 m   18    0   18/18            32.6       32.6     0.0
+      50 m   18    1   18/18            40.9       40.2    10.0
