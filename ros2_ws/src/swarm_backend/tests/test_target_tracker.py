@@ -6,7 +6,7 @@ import pytest
 from swarm_backend.config import SurveillanceConfig
 from swarm_backend.swarm.base_station import Mode
 from swarm_backend.swarm.dispatcher import Dispatcher
-from swarm_backend.swarm.messages import TrackObservation, TracksMsg
+from swarm_backend.swarm.messages import StatusMsg, TrackObservation, TracksMsg
 from swarm_backend.swarm.target_tracker import TargetTracker
 
 
@@ -117,7 +117,7 @@ def test_track_expires_and_time_to_base_computes_inbound_eta():
     assert tracker.tracks == {}
 
 
-def test_dispatcher_on_tracks_assigns_one_defender_when_two_see_the_same_target():
+def test_dispatcher_does_not_assign_targets_or_recall_self_started_drones():
     cfg = SurveillanceConfig(drone_ids=(1, 2, 3), reserve=0)
     d = Dispatcher(cfg)
     d.start(0.0)
@@ -125,13 +125,14 @@ def test_dispatcher_on_tracks_assigns_one_defender_when_two_see_the_same_target(
     d2_pos = (60.0, 45.0, -40.0)
     hostile = (220.0, 0.0, -40.0)
 
-    orders1 = d.on_tracks(TracksMsg(1, 1.0, (_obs(4, d1_pos, hostile, range_scale=0.7),), d1_pos), 1.0)
-    orders2 = d.on_tracks(TracksMsg(2, 1.05, (_obs(7, d2_pos, hostile, range_scale=1.3),), d2_pos), 1.05)
+    orders1 = d.on_tracks(TracksMsg(1, 1.0, (_obs(4, d1_pos, hostile),), d1_pos), 1.0)
+    orders2 = d.on_tracks(TracksMsg(2, 1.05, (_obs(7, d2_pos, hostile),), d2_pos), 1.05)
+    assert orders1 == [] and orders2 == []
 
-    assert len(d.tracker.tracks) == 1
-    assert [o for o in orders1 if o.mode is Mode.ENGAGE][0].drone_id == 1
-    assert [o for o in orders2 if o.mode is Mode.ENGAGE] == []
-    assert d.station.drones[2].mode is Mode.PATROL
+    # Self-started ENGAGE via StatusMsg is accepted without sending RETURN.
+    orders3 = d.on_status(StatusMsg(1, Mode.ENGAGE, 160.0, d1_pos), 1.1)
+    assert d.station.drones[1].mode is Mode.ENGAGE
+    assert [o for o in orders3 if o.mode is Mode.RETURN] == []
 
 
 def test_short_range_hostile_with_range_error_and_motion_stays_one_track():
@@ -151,30 +152,3 @@ def test_short_range_hostile_with_range_error_and_motion_stays_one_track():
         d1_close = (hostile[0] - 15.0 + 2.5 * k, hostile[1] - 4.0, -40.0)
         tracker.update(TracksMsg(1, t, (_obs(1, d1_close, hostile),), d1_close))
     assert len(tracker.tracks) == 1
-
-
-def test_dispatcher_keeps_actively_engaged_tracks_past_expiry_until_unengaged():
-    cfg = SurveillanceConfig(drone_ids=(1, 2), reserve=0, track_expiry_s=5.0)
-    d = Dispatcher(cfg)
-    d.start(0.0)
-    d1_pos = (60.0, -40.0, -40.0)
-    d.on_tracks(TracksMsg(1, 1.0, (_obs(1, d1_pos, (160.0, -40.0, -40.0)),), d1_pos), 1.0)
-    tid = next(iter(d.tracker.tracks))
-    assert d.station.targets[tid].owners == [1]
-
-    # Defender keeps reporting status while the track goes unseen for 7 s (> track_expiry_s=5 s).
-    # tick must NOT drop an engaged track while a defender is flying to intercept it.
-    d.station.on_status(1, 100.0, 4.0)
-    d.last_heard[1] = 4.0
-    d.last_heard[1] = 7.5
-    orders = d.tick(8.0)
-    assert tid in d.tracker.tracks
-    assert tid in d.station.targets
-    assert all(o.mode is not Mode.RETURN for o in orders)
-
-    # Once the defender loses the target, station releases it and the next tick expires the stale track.
-    d.station.on_target_lost(1, 8.1)
-    assert tid not in d.station.targets
-    assert tid in d.tracker.tracks
-    d.tick(8.2)
-    assert tid not in d.tracker.tracks

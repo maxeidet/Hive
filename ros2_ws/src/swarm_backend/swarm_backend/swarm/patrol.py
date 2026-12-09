@@ -70,7 +70,7 @@ class PatrolAction:
                                      config.arc_radius, n, config.arc_deg)[slot]
         self.mode = Mode.PATROL
         self.sector: tuple[float, float] | None = None
-        self.may_start = False  # kept for compatibility; engagements start only on ENGAGE order
+        self.may_start = True
         # Hold fire: sweep, but neither report nor attack what is seen. The scenarios set
         # it while the hostile drone climbs to its start point and waits there, so nobody
         # attacks it before its run starts.
@@ -201,7 +201,6 @@ class PatrolAction:
         elif self.mode is Mode.RETURN:
             self._sweep(dt)
             self._aim()
-            self._handle_sighting(now, position if fresh else None)
             if self.drone.reached(RETURN_TOLERANCE_M):
                 self.mode = Mode.PATROL
                 self._phi, self._hits = self.slot_angle, 0
@@ -227,6 +226,8 @@ class PatrolAction:
         world = tuple(p + r for p, r in zip(self.drone.position, fresh.value))
         self._sightings.append(SightingMsg(
             self.drone.id, world, self._hits >= self.config.confirmed_hits))
+        if self.may_start:
+            self._begin_engage()
 
     def _engage(self, now: float, fresh) -> None:
         self.attack.step()

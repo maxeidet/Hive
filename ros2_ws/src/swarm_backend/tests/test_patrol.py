@@ -70,31 +70,29 @@ def test_a_confirmed_detection_is_reported_with_its_world_position():
     assert patrol.take_sightings() == []
 
 
-def test_a_sighting_in_patrol_sends_sighting_and_does_not_start_an_engagement():
+def test_a_sighting_in_patrol_self_starts_when_may_start_is_true_and_waits_when_false():
     patrol, drone, inbox, clock = make()
-    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
+    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=False))
     run(patrol, drone, clock, 0.3, inbox, (20.0, 5.0, 0.0))
     assert patrol.mode is Mode.PATROL
     assert len(patrol.take_sightings()) == 3
     assert drone.mode != 'velocity'
 
+    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
+    run(patrol, drone, clock, 0.2, inbox, (20.0, 5.0, 0.0))
+    assert patrol.mode is Mode.ENGAGE
+    assert drone.mode == 'velocity'
 
-def test_a_detection_in_return_gives_a_sighting_unless_friendly():
+
+def test_return_flies_home_without_reengaging():
     patrol, drone, inbox, clock = make()
     drone.position = (120.0, 0.0, -20.0)
     patrol.apply(Order(2, Mode.ENGAGE, 'T1'))
     patrol.apply(Order(2, Mode.RETURN))
     assert patrol.mode is Mode.RETURN
-    # A detection at another defender's position is ignored.
-    patrol.note_friend(3, (140.0, 5.0, -20.0), now=clock[0])
-    run(patrol, drone, clock, 0.2, inbox, (20.0, 5.0, 0.0))
-    assert patrol.take_sightings() == []
-    # A detection of a hostile (away from neighbours) in RETURN is reported.
-    run(patrol, drone, clock, 1.0, inbox, (30.0, 0.0, 0.0))
-    sightings = patrol.take_sightings()
-    assert len(sightings) == 10
-    assert sightings[-1].confirmed
+    run(patrol, drone, clock, 0.5, inbox, (30.0, 0.0, 0.0))
     assert patrol.mode is Mode.RETURN
+    assert patrol.take_sightings() == []
 
 
 def test_hold_sweeps_but_neither_reports_nor_attacks():
@@ -107,7 +105,7 @@ def test_hold_sweeps_but_neither_reports_nor_attacks():
     assert patrol._phi != phi  # still sweeping
     patrol.hold = False  # the run starts: what it sees now counts, from the first image
     run(patrol, drone, clock, 0.3, inbox, (20.0, 5.0, 0.0))
-    assert patrol.mode is Mode.PATROL
+    assert patrol.mode is Mode.ENGAGE
     assert not patrol.take_sightings()[0].confirmed
 
 

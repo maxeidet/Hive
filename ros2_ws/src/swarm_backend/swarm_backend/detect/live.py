@@ -770,12 +770,14 @@ class LiveDetector:
             self.on_result(result)
 
     def _apply_order(self, order) -> None:
-        if self.lock is None:
-            self.lock = TargetLock()
         if order.mode is Mode.ENGAGE:
+            if self.lock is None and order.target_position is None:
+                return
+            if self.lock is None:
+                self.lock = TargetLock()
             self.lock.set_assignment(order.target_id, order.target_position,
                                      order.target_velocity, order.track_id, order.stamp)
-        else:
+        elif self.lock is not None:
             self.lock.clear_assignment()
 
     def _publish_tracks(self, tracks, camera: CameraModel, axes: Axes | None,

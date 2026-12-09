@@ -106,18 +106,17 @@ def test_a_lost_defender_is_back_on_patrol_after_a_respawn():
     orders = d.on_event(EventMsg(3, 'respawned'), 30.0)
     assert d.station.drones[3].mode is Mode.PATROL
     assert orders == [  # the arc shared by three again, drone 3 sweeping at once
-        Order(1, Mode.PATROL, None, (-45.0, -15.0), False),
-        Order(2, Mode.PATROL, None, (-15.0, 15.0), False),
-        Order(3, Mode.PATROL, None, (15.0, 45.0), False)]
+        Order(1, Mode.PATROL, None, (-45.0, -15.0), True),
+        Order(2, Mode.PATROL, None, (-15.0, 15.0), True),
+        Order(3, Mode.PATROL, None, (15.0, 45.0), True)]
 
 
-def test_a_respawned_attacker_drops_its_target():
+def test_a_respawned_attacker_returns_to_patrol():
     d = Dispatcher(CONFIG)
     d.start(0.0)
     for i in CONFIG.drone_ids:
         d.on_status(StatusMsg(i, Mode.PATROL, CONFIG.arc_radius), 0.5)
-    d.on_sighting(SightingMsg(2, (CONFIG.arc_radius + 40.0, 0.0, -30.0), True), 1.0)
+    d.on_status(StatusMsg(2, Mode.ENGAGE, CONFIG.arc_radius + 40.0), 1.0)
     assert d.station.drones[2].mode is Mode.ENGAGE
     d.on_event(EventMsg(2, 'respawned'), 2.0)
     assert d.station.drones[2].mode is Mode.PATROL and d.station.drones[2].target is None
-    assert d.station.targets == {} and d.associator._tracks == {}

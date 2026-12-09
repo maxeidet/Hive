@@ -536,3 +536,14 @@ def test_publish_tracks_sends_only_confirmed_non_friendly_tracks_at_tracks_rate(
     assert len(sent) == 1
     live._publish_tracks(filtered, camera, axes, 1.2)
     assert len(sent) == 2
+
+
+def test_patrol_order_does_not_enable_target_lock_without_lock_flag():
+    from swarm_backend.detect.live import LiveDetector
+    from swarm_backend.swarm.base_station import Mode, Order
+
+    live = LiveDetector.__new__(LiveDetector)
+    live.lock = None
+    live._apply_order(Order(1, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
+    live._apply_order(Order(1, Mode.RETURN))
+    assert live.lock is None

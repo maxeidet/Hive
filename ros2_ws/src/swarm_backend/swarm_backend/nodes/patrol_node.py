@@ -58,7 +58,7 @@ class PatrolNode:
             make_attack=lambda guard, attack: make_attack(
                 guidance, self.drone, self.inbox, attack, swarm_config.intercept,
                 self.clock, guard=guard, keep_recent_s=STALE_DETECTION_S),
-            report_tracks=True)
+            report_tracks=False)
         node.create_subscription(PointStamped, topic(drone_id, POSITION_TOPIC),
                                  self._on_position, 10)
         node.create_subscription(Vector3Stamped, topic(drone_id, OFFSET_TOPIC),
