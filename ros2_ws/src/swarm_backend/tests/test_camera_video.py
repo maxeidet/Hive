@@ -100,8 +100,8 @@ def test_pose_at_interpolates_between_logged_poses(tmp_path):
 def test_labels():
     lines, kind = cv.label_lines('x500_gimbal_3', {'id': 3, 'status': 'intercept',
                                                    'attack': {'range_m': 41.6}}, 'x500_4')
-    assert lines == ['D3 defender', 'intercept  est. 42 m'] and kind == 'engaged'
-    assert cv.label_lines('x500_4', None, 'x500_4') == (['D4 hostile'], 'hostile')
+    assert lines == ['Defender 3', 'intercept  est. 42 m'] and kind == 'engaged'
+    assert cv.label_lines('x500_4', None, 'x500_4') == (['Hostile 4'], 'hostile')
     assert cv.ascii_text('Drone 3 searching → intercept') == 'Drone 3 searching -> intercept'
 
 
@@ -205,3 +205,10 @@ def test_base_drone_labelled_base_only():
     # Drone 0 stands in the base all run: "base", not "D0 base" and its status (landed).
     assert cv.label_lines('x500_0', {'id': 0, 'status': 'landed', 'hostile': False}, 'x500_4') == \
         (['base'], 'other')
+
+
+def test_mapper_labelled_mapper():
+    # The lidar drone the operator sends to map (ui.jsonl: mapper) is the Mapper, also as drone 0.
+    assert cv.label_lines('x500_lidar_360_0', {'id': 0, 'status': 'flying', 'hostile': False,
+                                               'mapper': True}, 'x500_hostile_5') == \
+        (['Mapper', 'flying'], 'defender')

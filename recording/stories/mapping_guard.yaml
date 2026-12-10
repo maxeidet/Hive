@@ -1,0 +1,45 @@
+# Mapping guard (scenarios/mapping_guard.sh): drone 0 maps an area, four defenders hold its
+# outline, one hostile flies straight in. Recorded with:
+#   recording/record.sh --screen --model gz_x500_lidar_360 scenarios/mapping_guard.sh
+# Build: recording/video.sh final --story mapping_guard --preview  (then without --preview).
+# yolo: the attacking defender's YOLO view with its boxes; chase: the live camera behind it;
+# ui: the operator UI as filmed from the screen (record.sh --screen).
+title: Hive - guarding a mapping drone
+subtitle: four defenders on the outline, one hostile straight in
+take: best
+end_card: results
+
+scenes:
+- caption: The Mapper maps the area, the defenders take its outline (8x speed)
+  from: takeoff - 20         # takeoff: the first defender armed (after Defend)
+  to: release
+  layout: full
+  show: [ui]
+  speed: 8
+
+- caption: The hostile flies in straight
+  from: release
+  to: first_sighting - 4
+  layout: side
+  show: [ui, chase]
+
+- caption: Defender {attacker} detects the hostile - its camera with the detector's boxes
+  from: first_sighting - 4
+  to: hit
+  layout: grid
+  show: [ui, yolo, chase, "plot:range"]
+  insights: true
+
+- caption: The hit - replay at half speed
+  from: hit - 2.5
+  to: hit + 0.2
+  layout: side
+  show: [yolo, chase]
+  speed: 0.5
+  insights: [time_to_hit, closest]
+
+- caption: Defender {attacker} returns to the outline
+  from: hit
+  to: hit + 10
+  layout: side
+  show: [ui, chase]

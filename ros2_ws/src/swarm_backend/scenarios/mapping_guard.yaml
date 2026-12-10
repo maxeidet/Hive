@@ -1,0 +1,79 @@
+# Mapping guard: drone 0 maps a circular area with the lidar (DAEP, through explorenode), four
+# gimbal defenders hold slots spread evenly on the area's outline, and one hostile drone flies
+# straight in toward the area's centre. Run with `./mount-backend.sh scenario mapping_guard`
+# (swarm_backend/scenarios/mapping_guard.py has the steps). Same format as config/swarm.yaml.
+#
+# The mapped area is the surveillance circle: centre surveillance.base_position, radius
+# surveillance.arc_radius. DAEP maps the axis-aligned box around it (explore/area.py).
+
+swarm:
+  rate_hz: 10.0
+  takeoff_altitude: 5.0
+  position_tolerance: 0.3
+  formation_spacing: 4.0
+
+# Spawn poses are Gazebo ENU (x east, y north). hive_base and hive_forest share the camp: only a
+# 7 m circle around the origin is free of camp objects, so everyone starts close to drone 0
+# (the poses of surveillance.yaml and surveillance2.yaml).
+drones:
+  # The mapping drone, started by docker/start-stellar.sh -m gz_x500_lidar_360 (as mapping.yaml).
+  - id: 0
+    spawn_pose: [0.0, 0.0, 0.0]
+    model: gz_x500_lidar_360
+
+  - id: 1
+    spawn_pose: [-2.0, -4.0, 0.0]
+    model: gz_x500_gimbal
+
+  - id: 2
+    spawn_pose: [1.0, -4.0, 0.0]
+    model: gz_x500_gimbal
+
+  - id: 3
+    spawn_pose: [4.0, -4.0, 0.0]
+    model: gz_x500_gimbal
+
+  - id: 4
+    spawn_pose: [-5.0, 4.0, 0.0]
+    model: gz_x500_gimbal
+
+  # The hostile drone: parked in the camp; each run restarts it at its start point.
+  - id: 5
+    spawn_pose: [-5.0, 0.0, 0.0]
+    model: gz_x500_hostile    # friendly drones pass through it (docker/drone_collisions.py)
+
+attack:
+  attacker_id: 1            # only used by the fake detector's default; patrol sets its own
+  target_id: 5              # the hostile drone (never 0: that is the mapper)
+  guard_altitude: 30.0      # not used by the patrol (it guards its slot); must be >= min_altitude
+  search_pitch_deg: 10.0
+  max_speed: 6.0            # m/s
+  min_altitude: 25.0        # m; above the trees (20 m) and the mapper (it stays below
+                            # explore/area.py UI_Z_MAX, 24 m)
+
+surveillance:
+  drone_ids: [1, 2, 3, 4]   # slot order round the circle
+  base_position: [0.0, 0.0] # world NED x, y: the centre of the mapped area
+  threat_heading_deg: 0.0   # the hostile comes from the north (mapping_guard --bearing turns it)
+  arc_deg: 360.0            # the whole outline: 4 slots 90 deg apart, at -135, -45, 45, 135
+  face_outward: true
+  arc_radius: 40.0          # m: the mapped area's radius, and where the defenders hold
+  altitude: 40.0            # m above each defender's start point
+  aim_beyond_arc: 30.0
+  sweep_deg_s: 30.0
+  leash_m: 400.0
+  close_radius_m: 40.0      # = arc_radius: inside the mapped area a target may take the last defender
+  reserve: 1
+  resweep_delay_s: 10.0
+  confirmed_hits: 10
+  contact_m: 3.0
+  gate_m: 15.0
+  track_expiry_s: 5.0
+  status_hz: 2.0
+  status_timeout_s: 5.0
+
+detect:
+  match_radius_px: 25.0
+  hostile_altitude_min: 40.0
+  hostile_altitude_max: 40.0
+  body_mask: false

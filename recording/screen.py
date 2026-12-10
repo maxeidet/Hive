@@ -190,7 +190,7 @@ def cut(args) -> int:
         raise SystemExit(f'The screen recording starts {-offset:.1f} s after sim time '
                          f'{args.start:g}: use a later --start.')
     out = args.out or args.run / f'{args.name}_{args.start:g}.mp4'
-    subprocess.run(cut_command(src, out, offset, w1 - w0, args.duration), check=True)
+    subprocess.run(cut_command(src, out, offset, w1 - w0, args.duration, args.fps), check=True)
     print(f'Wrote {out}: sim time {args.start:g} to {args.start + args.duration:g} s '
           f'({w1 - w0:.1f} s on the computer\'s clock)')
     return 0
@@ -213,6 +213,9 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument('--start', type=float, required=True, help='sim time of the first frame')
     c.add_argument('--duration', type=float, required=True, help='sim seconds')
     c.add_argument('--out', type=Path)
+    c.add_argument('--fps', type=int, default=FPS,
+                   help='frames per sim second (default %(default)s); the film holds more where '
+                        'the sim ran slower than real time')
     c.add_argument('--name', default='screen', help='which film: <name>.mkv (default screen)')
     args = p.parse_args(argv)
     return record(args) if args.cmd == 'record' else cut(args)

@@ -167,8 +167,8 @@ export class Cubes3D {
     this.controls.update();
   }
 
-  // Drones: [{id, north, east, altitude, heading_deg, color, gimbal_heading_deg,
-  // gimbal_pitch_deg, camera_hfov_deg}]; area: {shape, points} or null.
+  // Drones: [{id, north, east, altitude, heading_deg, color, trail, gimbal_heading_deg,
+  // gimbal_pitch_deg, camera_hfov_deg}] (trail: false hides the flight trail); area: {shape, points} or null.
   setScene(drones, area) {
     const seen = new Set();
     for (const d of drones) {
@@ -181,7 +181,8 @@ export class Cubes3D {
       m.model.userData.accent.color.set(d.color);
       for (const o of [m.trail, m.stick, m.edges, m.faces]) o.material.color.set(d.color);
       this.setStick(m, at);
-      this.addTrail(m, at);
+      m.trail.visible = d.trail !== false;
+      if (m.trail.visible) this.addTrail(m, at);
       this.setFrustum(m, at, d);
     }
     for (const [id, m] of this.drones) if (!seen.has(id)) { this.removeDrone(m); this.drones.delete(id); }
@@ -285,8 +286,8 @@ export class Cubes3D {
     let camera = this.top;
     if (tilted) {
       camera = this.tilted;
-      // The drone models grow with the distance, so they stay a few dozen pixels big.
-      for (const m of this.drones.values()) m.model.scale.setScalar(Math.max(1, Math.min(30, camera.position.distanceTo(m.model.position) / 35)));
+      // The drone models grow with the distance, so they stay visible (about half the old size).
+      for (const m of this.drones.values()) m.model.scale.setScalar(Math.max(0.5, Math.min(15, camera.position.distanceTo(m.model.position) / 70)));
       if (camera.aspect !== W / H) { camera.aspect = W / H; camera.updateProjectionMatrix(); }
     } else {
       const { cx, cy, scale } = view;

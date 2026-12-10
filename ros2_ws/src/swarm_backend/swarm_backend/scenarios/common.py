@@ -102,9 +102,10 @@ def setup_options(args) -> dict:
             'guidance': args.guidance}
 
 
-def run_surveillance(node_name: str, config, options, args, body):
+def run_surveillance(node_name: str, config, options, args, body, before=None):
     """Make the surveillance world (Gazebo, or the simulation with --sim), set it up, call
-    body(world), and always stop and land. Returns (exit code, world or None)."""
+    body(world), and always stop and land. `before(world)`, if given, is called before the
+    setup (the defenders still on the ground). Returns (exit code, world or None)."""
     if args.sim:
         from swarm_backend.scenarios.sim_surveillance import SimSurveillance
         try:
@@ -112,7 +113,7 @@ def run_surveillance(node_name: str, config, options, args, body):
         except (RuntimeError, ValueError) as e:
             print(e)
             return 1, None
-        return _fly(world, body), world
+        return _fly(world, body, before), world
 
     from swarm_backend.runner import spinning
     from swarm_backend.scenarios.gazebo_surveillance import ros_world
@@ -122,16 +123,18 @@ def run_surveillance(node_name: str, config, options, args, body):
         print(e)
         return 1, None
     with spinning(node):
-        code = _fly(world, body)
+        code = _fly(world, body, before)
     node.destroy_node()
     rclpy.try_shutdown()
     return code, world
 
 
-def _fly(world, body) -> int:
+def _fly(world, body, before=None) -> int:
     code = 0
     restart = False
     try:
+        if before is not None:
+            before(world)
         world.setup()
         body(world)
     except RestartGazebo as e:

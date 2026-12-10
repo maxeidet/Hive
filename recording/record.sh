@@ -464,7 +464,7 @@ if [ "$MAPPING" = 1 ]; then
     done
   fi
 else
-start_part scenario "cd $SB && SWARM_CONFIG=$CONFIG $SCENARIO_CMD"
+start_part scenario "cd $SB && SWARM_CONFIG=$CONFIG RECORD_DIR=$REPO/$RUN $SCENARIO_CMD"
 if [ "$DRY" = 1 ]; then
   echo "WAIT scenario: until it ends; every 5 s check that every part still runs"
   [ "$KEEP_NEXT" = 1 ] || echo "WAIT scenario: or ${AFTER_S} sim s after '$LAST_LINE' (its last engagement), then stop: no landing"

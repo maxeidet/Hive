@@ -337,7 +337,7 @@
         <div id="scanAreaBox"><span class="label">Area</span><b id="scanArea">–</b></div>
         <div id="scanSpanBox"><span class="label" id="scanSpanLbl">Span</span><b id="scanSpan">–</b></div>
       </div>
-      <div class="row"><button class="btn scan" id="scanSend" disabled>Send</button><button class="btn" id="scanUndo" disabled>Undo</button><button class="btn" id="scanClear" disabled>Clear</button><span class="note" id="scanNote">click the map to add corners</span></div>
+      <div class="row"><button class="btn scan" id="scanSend" disabled>Send</button><button class="btn" id="scanUndo" disabled>Undo</button><button class="btn" id="scanClear" disabled>Clear</button><button class="btn primary" id="defend" hidden disabled title="Send the defenders to hold the outline of the map area (scenarios/mapping_guard.sh)">Defend</button><span class="note" id="scanNote">click the map to add corners</span></div>
       <div class="stopcov">
         <div class="stophead"><span class="label">Stop at coverage</span><b id="stopVal">85<small>%</small></b></div>
         <div class="covbar" title="Bar: how much of the area the mission has mapped. Handle: the coverage at which the mission ends; drag it to change it.">
@@ -458,7 +458,7 @@
   // targets (a wave), each detection and attack target spots the target nearest to it; an
   // attack with no target position spots the target only when there is just one.
   let spottedIds = new Set();
-  const spottedTargets = ds => {
+  const spottedTargets = (ds, blindToo = true) => {
     const targets = ds.filter(d => d.hostile && d.north != null), seen = new Set(), points = [];
     let blind = false;  // a defender attacking with no target position
     for (const d of ds) {
@@ -474,17 +474,29 @@
       }
       if (best) seen.add(best.id);
     }
-    if (blind && targets.length === 1) seen.add(targets[0].id);
+    if (blindToo && blind && targets.length === 1) seen.add(targets[0].id);
     return seen;
   };
+  // Hostiles whose position a defender has estimated (a detection or an attack target). Only
+  // they are drawn; one stays until it is shot down (its PX4 goes silent), so a detection that
+  // drops out for a moment does not make it flicker.
+  const estimatedIds = new Set();
   const isSpotted = d => d.hostile && spottedIds.has(d.id);
   const trackColor = d => d.hostile ? css(isSpotted(d) ? '--hostile' : '--unknown') : css('--friend');
-  const callsign = d => (d.hostile ? (isSpotted(d) ? 'Hostile ' : 'Unknown ') : 'Drone ') + d.id;
+  // Names as the event log has them (ui/model.py _who): Mapper, Defender N, Hostile N.
+  const friendName = d => d.mapper ? 'Mapper' : (d.defender ? 'Defender ' : 'Drone ') + d.id;
+  const callsign = d => d.hostile ? (isSpotted(d) ? 'Hostile ' : 'Unknown ') + d.id : friendName(d);
   const MARK = `<svg class="quad mark" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 7L41 24 24 41 7 24z" fill="currentColor" fill-opacity=".14" stroke="currentColor" stroke-width="1.6"/>
     <circle class="dot" cx="24" cy="24" r="3" fill="currentColor"/><text class="q" x="24" y="29.5" text-anchor="middle" font-size="16" font-weight="600" fill="currentColor" font-family="system-ui, sans-serif">?</text></svg>`;
   const area = () => draft || (server && server.search_area);
   const fmt = (v, unit = '', digits = 0) => v == null ? '–' : v.toFixed(digits) + unit;
   const stale = d => d.age_s == null || d.age_s > STALE_S;
+  // A hostile whose PX4 went silent was shot down (taken out of the sim): not drawn any more.
+  const gone = d => d.hostile && (stale(d) || !estimatedIds.has(d.id));
+  // The gimbal camera: in 3D the camera pyramid of the Mapper only (the defenders' would hide
+  // the map); in 2D the opposite, the defenders' sweep (the search) and not the Mapper's.
+  const showGimbal = d => !d.hostile && !d.defender;
+  const showSweep = d => !d.hostile && !d.mapper;
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const tfmt = s => { s = Math.max(0, Math.floor(s)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60;
     return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
@@ -620,13 +632,13 @@
     // Drones: camera field of view, gimbal sweep trail, attack overlay, body, detection.
     const fovLen = Math.min(f.w, f.h) * 0.16;
     for (const d of server.drones) {
-      if (d.north == null) continue;
+      if (d.north == null || gone(d)) continue;
       const [n, e] = pos(d), [x, y] = toPx(n, e), c = trackColor(d), dim = stale(d) ? 0.35 : 1;
       ctx.globalAlpha = dim;
       const gh = ang(d, 'gimbal_heading_deg');
       // Where the gimbal pointed: one arc at the tip of the gimbal line, fading with age.
       // The newest sample is where the gimbal is gliding to, so it ends at the drawn heading.
-      const tr = d.hostile ? [] : trails[d.id] || [], pts = gh == null || d.hostile ? tr : [...tr.slice(0, -1), { t: now, h: gh }];
+      const tr = showSweep(d) ? trails[d.id] || [] : [], pts = gh == null || !showSweep(d) ? tr : [...tr.slice(0, -1), { t: now, h: gh }];
       ctx.lineWidth = 2; ctx.strokeStyle = c; ctx.lineCap = 'round';
       for (let i = 1; i < pts.length; i++) {
         const h0 = pts[i - 1].h, dh = wrap(pts[i].h - h0);
@@ -634,7 +646,7 @@
         ctx.beginPath(); ctx.arc(x, y, fovLen, rad(h0 - 90), rad(h0 + dh - 90), dh < 0); ctx.stroke();
       }
       ctx.lineCap = 'butt'; ctx.globalAlpha = dim;
-      if (gh != null && !d.hostile) {
+      if (gh != null && showSweep(d)) {
         ctx.beginPath(); ctx.moveTo(x, y);
         const hfov = d.camera_hfov_deg || CAMERA_HFOV_DEG;  // the mapping drone's camera is 60 deg
         ctx.arc(x, y, fovLen, rad(gh - hfov / 2 - 90), rad(gh + hfov / 2 - 90)); ctx.closePath();
@@ -653,7 +665,7 @@
       }
       drawSymbol(d, x, y, c, now);
       if (!d.hostile) {
-        ctx.font = '600 11px ' + css('--sans'); ctx.fillStyle = c; ctx.fillText('D' + d.id, x + 21, y - 3);
+        ctx.font = '600 11px ' + css('--sans'); ctx.fillStyle = c; ctx.fillText(friendName(d), x + 21, y - 3);
         ctx.font = '10px ' + css('--mono'); ctx.fillStyle = css('--muted'); ctx.fillText(fmt(d.altitude, ' m'), x + 21, y + 9);
       }
       if (d.detection) {
@@ -782,11 +794,11 @@
   function drawCubes(r, W, H) {
     const st = cubes.canvas.style;
     st.left = r.left + 'px'; st.top = r.top + 'px'; st.width = W + 'px'; st.height = H + 'px';
-    const shown = server.drones.filter(d => d.north != null && d.altitude != null);
+    const shown = server.drones.filter(d => d.north != null && d.altitude != null && !gone(d));
     const sc = scanShown();
     cubes.scene.setScene(shown.map(d => { const [north, east] = pos(d);
-      return { id: d.id, north, east, altitude: d.altitude, heading_deg: ang(d, 'heading_deg'), color: trackColor(d),
-               gimbal_heading_deg: d.hostile ? null : ang(d, 'gimbal_heading_deg'), gimbal_pitch_deg: d.gimbal_pitch_deg,
+      return { id: d.id, north, east, altitude: d.altitude, heading_deg: ang(d, 'heading_deg'), color: d.hostile ? css('--hostile') : trackColor(d),
+               trail: !d.defender, gimbal_heading_deg: showGimbal(d) ? ang(d, 'gimbal_heading_deg') : null, gimbal_pitch_deg: d.gimbal_pitch_deg,
                camera_hfov_deg: d.camera_hfov_deg || (d.gimbal_heading_deg != null ? CAMERA_HFOV_DEG : null) }; }),
       sc ? { shape: sc.shape, points: sc.points } : null);
     cubes.scene.draw(view, W, H, tilted);
@@ -854,14 +866,14 @@
   // The glass label next to the hostile: its range to whoever attacks it (and time to
   // impact), else to the base.
   function placeCallout(f) {
-    const co = $('callout'), live = server.drones.filter(d => d.hostile && d.north != null && !stale(d)), h = live.find(isSpotted) || live[0];
+    const co = $('callout'), live = server.drones.filter(d => d.hostile && d.north != null && !gone(d)), h = live.find(isSpotted) || live[0];
     if (!h || !overlay()) { co.hidden = true; return; }
     const [x, y] = toPx(...pos(h));
     if (x < f.x - 40 || x > f.x + f.w + 40 || y < f.y - 80 || y > f.y + f.h + 40) { co.hidden = true; return; }
     const hunter = server.drones.find(d => d.attack && d.attack.target && ENGAGED.includes(d.status));
     const a = area(), toBase = Math.hypot(h.north - a.centre[0], h.east - a.centre[1]);
     const lost = hunter && hunter.status === 'target lost';
-    const html = `<div class="k" style="color:${lost ? 'var(--warn)' : trackColor(h)}">${hunter ? (lost ? 'Lost by D' : 'Tracked by D') + hunter.id : callsign(h)}</div>
+    const html = `<div class="k" style="color:${lost ? 'var(--warn)' : trackColor(h)}">${hunter ? (lost ? 'Lost by ' : 'Tracked by ') + friendName(hunter) : callsign(h)}</div>
       <b>${hunter ? fmt(hunter.attack.range_m, '', 0) : toBase.toFixed(0)}<small> m ${hunter ? 'to D' + hunter.id : 'to base'}</small></b>
       <p>${fmt(h.altitude, ' m')} · ${fmt(h.speed, ' m/s', 1)}${hunter && hunter.attack.impact_s != null ? ` · impact ${hunter.attack.impact_s.toFixed(1)} s` : ''}</p>`;
     if (co.innerHTML !== html) co.innerHTML = html;
@@ -930,7 +942,7 @@
     const box = $('cards'), a = area();
     // Engaged defenders first, then the others by id, the hostile last.
     const rank = d => d.hostile ? 2 : ENGAGED.includes(d.status) ? 0 : 1;
-    const order = [...server.drones].sort((p, q) => rank(p) - rank(q) || p.id - q.id);
+    const order = server.drones.filter(d => !gone(d)).sort((p, q) => rank(p) - rank(q) || p.id - q.id);
     for (const d of order) {
       let el = box.querySelector(`[data-id="${d.id}"]`);
       if (!el) {
@@ -968,7 +980,7 @@
         ? `<span>alt <b>${fmt(d.altitude, ' m')}</b></span><span>spd <b>${fmt(d.speed, '', 1)}</b></span><span>hdg <b>${fmt(d.heading_deg, '°')}</b></span>`
         : `<span>spd <b>${fmt(d.speed, '', 1)}</b></span><span title="Gimbal heading, pitch ${fmt(d.gimbal_pitch_deg, '°')}; ${inArea ? 'inside' : 'outside'} the search sector">gmb <b style="${d.gimbal_heading_deg != null && !inArea ? 'color:var(--warn)' : ''}">${fmt(d.gimbal_heading_deg, '°')}</b></span><span>msg <b>${age}</b></span>`;
     }
-    for (const el of [...box.children]) if (!server.drones.some(d => String(d.id) === el.dataset.id)) el.remove();
+    for (const el of [...box.children]) if (!order.some(d => String(d.id) === el.dataset.id)) el.remove();
   }
 
   function renderSummary() {
@@ -992,8 +1004,8 @@
   }
   function eventHtml(e) {
     let text = esc(e.text);
-    text = text.replace(/^Drone (\d+)/, (m, id) => {
-      const d = server && server.drones.find(o => String(o.id) === id);
+    text = text.replace(/^(?:Drone|Defender) (\d+)|^Mapper/, (m, id) => {
+      const d = server && server.drones.find(o => id ? String(o.id) === id : o.mapper);
       return `<span class="who" style="color:${d ? trackColor(d) : 'var(--friend)'}">${m}</span>`;
     });
     return `<div class="ev ${e.kind} ${e.level || ''}${freshIds.has(e.id) ? ' new' : ''}"><time>T+${tfmt(e.t)}</time><i></i><p>${text}${e.detail ? `<em>${esc(e.detail)}</em>` : ''}</p></div>`;
@@ -1093,6 +1105,7 @@
 
   // ---- which map: the operator chooses before the first area (continue, blank or saved) --
   let mapDlgOpen = false, mapListKey = '', mapBusy = false;
+  let defendBusy = false;  // a Defend request on its way
   const cubesText = n => n == null ? '' : n >= 1e6 ? `${(n / 1e6).toFixed(1)} M cubes` : n >= 1e3 ? `${Math.round(n / 1e3)} k cubes` : `${n} cubes`;
   const whenText = iso => iso ? iso.replace('T', ' ').slice(0, 16) : '';
   const mapInfo = m => [cubesText(m.cubes), whenText(m.modified)].filter(Boolean).join(' · ');
@@ -1198,6 +1211,9 @@
     $('scanSend').disabled = !mapChosen || !(scanDraft && scanDraft.closed && (circle ? r >= 3 : pts.length >= 3 && !crossing));
     $('scanUndo').disabled = !pts.length;
     $('scanClear').disabled = !scanDraft && !m.shape;
+    const guard = server.defend || {};  // a mapping guard scenario waiting for Defend
+    $('defend').hidden = !guard.connected && !guard.sent;
+    $('defend').disabled = !guard.connected || !m.shape || !!scanDraft || defendBusy;
     $('legendScan').hidden = !s && mode !== 'map';
     for (const b of document.querySelectorAll('.tools .tab')) { const on = b.dataset.tool === tool; b.setAttribute('aria-checked', String(on)); b.setAttribute('aria-selected', String(on)); }
     $('hintPolygon').hidden = tool !== 'polygon'; $('hintCircle').hidden = tool !== 'circle';
@@ -1261,7 +1277,7 @@
       server.map_area = out; scanDraft = null;
       if (body.stop_coverage_pct != null) { server.stop_coverage_pct = body.stop_coverage_pct; stopDraft = null; }
       const live = server.explore && server.explore.connected;
-      scanMsg = { text: out.shape ? (live ? `sent to the mapping planner, revision ${out.revision}` : `stored only (no mapping planner), revision ${out.revision}`)
+      scanMsg = { text: out.shape ? (live ? `sent to the mapping planner, revision ${out.revision}` : `stored, revision ${out.revision}: sent when the mapping planner starts`)
         : live ? 'cleared, mapping stopped' : 'cleared' };
     } catch (e) {
       scanMsg = { text: e.message, err: true };
@@ -1280,6 +1296,19 @@
     if (scanDraft) scanDraft = null;
     if (server && server.map_area.shape && !missionOver()) scanMsg = { text: 'the drone is mapping this area: Clear stops it' };
     syncScan();
+  };
+  $('defend').onclick = async () => {
+    defendBusy = true; syncScan();
+    try {
+      const res = await fetch('/api/defend', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.error || res.statusText);
+      server.defend = { ...(server.defend || {}), sent: out.sent };
+      scanMsg = { text: `defenders sent to a ${Math.round(out.radius_m)} m circle round the area` };
+    } catch (e) {
+      scanMsg = { text: e.message, err: true };
+    }
+    defendBusy = false; syncScan();
   };
   $('scanUndo').onclick = undoScan;
   $('scanClear').onclick = () => { const had = server.map_area.shape; scanDraft = null; scanMsg = null; if (had) sendScan({ points: [] }); else syncScan(); };
@@ -1454,6 +1483,8 @@
       }
       server = next;
       spottedIds = spottedTargets(next.drones);
+      for (const id of spottedTargets(next.drones, false)) estimatedIds.add(id);
+      for (const d of next.drones) if (d.hostile && stale(d)) estimatedIds.delete(d.id);
       $('linkDot').classList.add('ok');
       $('linkText').textContent = `${server.drones.length} drone${server.drones.length === 1 ? '' : 's'} · ${Math.round(1000 / POLL_MS)} Hz`;
       takeEvents(server.events); syncMap(); syncForm(); syncScan(); renderCards(); renderSummary();

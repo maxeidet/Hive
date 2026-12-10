@@ -400,7 +400,13 @@ def record(args) -> int:
     gazebo = Gazebo()
     world = gazebo.world
     names = {a: model_name(a) for a in angles}
-    directors = {a: Director(a, cfg['replay_angles'][a], cfg['defenders'], cfg.get('hostiles', cfg['hostile']),
+    defenders, hostiles = cfg['defenders'], cfg.get('hostiles', cfg['hostile'])
+    if (folder / 'run.json').exists():  # the run's own roles (record.sh writes it first)
+        info = json.loads((folder / 'run.json').read_text())
+        defenders, hostiles = info.get('defenders') or defenders, info.get('hostiles') or hostiles
+        print(f'Roles from run.json: defenders {", ".join(defenders)}; hostiles '
+              f'{", ".join(hostiles)}', flush=True)
+    directors = {a: Director(a, cfg['replay_angles'][a], defenders, hostiles,
                              live['smooth_s']) for a in angles}
     tracker = Tracker(tuple(cfg['graveyard_enu']))
     node = Node()
@@ -542,14 +548,16 @@ def label_lines(model: str, drone: dict | None, hostile: str,
     if model.startswith(birds_prefix):  # before drone_id: bird_1 is not drone 1
         return ['bird'], 'bird'
     i = drone_id(model)
+    if drone and drone.get('mapper'):  # the lidar drone the operator sends to map (ui.jsonl)
+        return ['Mapper', drone.get('status') or ''], 'defender'
     if i == 0:  # drone 0 stands in the base all run (its PX4 runs the container)
         return ['base'], 'other'
     if model == hostile or (drone and drone.get('hostile')):
-        return [f'D{i} hostile'], 'hostile'
+        return [f'Hostile {i}'], 'hostile'
     if drone is None:
-        return [f'D{i}'], 'other'
+        return [f'Drone {i}'], 'other'
     status = drone.get('status') or ''
-    lines = [f'D{i} {"base" if i == 0 else "defender"}', status]
+    lines = [f'Defender {i}', status]
     attack = drone.get('attack') or {}
     if attack.get('range_m') is not None and status in ('intercept', 'target lost'):
         # The defender's own estimate (est_error in takes.json), not the true distance that the

@@ -26,6 +26,9 @@ from swarm_backend.ui.replay import ReplayUi, load_recording
 
 MOMENTS = ('start', 'release', 'takeoff', 'first_sighting', 'intercept', 'hit', 'return',
            'landed', 'end',
+           # mapping guard, before the first take's end: the operator chose the map, sent the
+           # map area (Send) and the Mapper armed
+           'map_choice', 'send', 'mapping',
            # two hostiles at once (baseline_eval --hostiles 2), in run.json's hostiles order;
            # then `hit` is when the last one is down and `first_sighting` the earlier sighting
            'first_sighting_1', 'first_sighting_2', 'hit_1', 'hit_2')
@@ -38,12 +41,15 @@ HIT_WINDOW_S = 0.5        # ...in this long before the hostile is taken out: a h
 CONTACT_LOOKBACK_S = 30.0  # taken out later than that (a collision, slow clean-up): the contact counts
 CONFIG = REPO / 'recording' / 'recording_config.json'
 
-SIGHTING = re.compile(r'^Drone (\d+) sees the target')
-INTERCEPT = re.compile(r'^Drone (\d+) .*→ intercept$')
-HIT = re.compile(r'^Drone (\d+) hit the target')
-RETURN = re.compile(r'^Drone (\d+) back to searching')
-ARMED = re.compile(r'^Drone (\d+) armed$')
-LANDED = re.compile(r'^Drone (\d+) landed and disarmed')
+SIGHTING = re.compile(r'^(?:Drone|Defender) (\d+) sees the target')
+INTERCEPT = re.compile(r'^(?:Drone|Defender) (\d+) .*→ intercept$')
+HIT = re.compile(r'^(?:Drone|Defender) (\d+) hit the target')
+RETURN = re.compile(r'^(?:Drone|Defender) (\d+) back to searching')
+ARMED = re.compile(r'^(?:Drone|Defender) (\d+) armed$')
+MAPPER_ARMED = re.compile(r'^Mapper armed$')
+MAP_CHOICE = re.compile(r'^(Continuing the last map|Started a blank map|Loaded the saved map)')
+MAP_SENT = re.compile(r'^Map area revision \d+$')
+LANDED = re.compile(r'^(?:Drone|Defender) (\d+) landed and disarmed')
 
 
 @dataclass
@@ -384,6 +390,9 @@ def find_takes(folder: Path) -> list[Take]:
     defenders = _ids(info.defenders)
     armed = [s for s, _, e in events
              if (m := ARMED.match(e['text'])) and int(m.group(1)) in defenders]
+    mapper = [s for s, _, e in events if MAPPER_ARMED.match(e['text'])]
+    sent = [s for s, _, e in events if MAP_SENT.match(e['text'])]
+    chosen = [s for s, _, e in events if MAP_CHOICE.match(e['text'])]
     landed = [s for s, _, e in events
               if (m := LANDED.match(e['text'])) and int(m.group(1)) in defenders]
 
@@ -397,6 +406,15 @@ def find_takes(folder: Path) -> list[Take]:
         took = [s for s in armed if start <= s < end] or armed[:1]
         if took:
             m['takeoff'] = took[0]
+        mapping = [s for s in mapper if s < end]
+        if mapping and n == 0:  # the first Send (only the UI film may be running by then)
+            m['mapping'] = round(mapping[0], 3)
+        sends = [s for s in sent if s < end]
+        if sends and n == 0:
+            m['send'] = round(sends[0], 3)
+            before = [s for s in chosen if s <= sends[0]]
+            if before:  # the map chosen for it: the operator draws the area after this
+                m['map_choice'] = round(before[-1], 3)
         down = [s for s in landed if start <= s < end] or landed[-1:]
         if down:
             m['landed'] = down[-1]

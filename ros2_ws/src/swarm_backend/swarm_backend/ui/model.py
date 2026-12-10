@@ -411,7 +411,12 @@ class Event:
 
 
 def _who(view: dict) -> str:
-    # The target too is just 'Drone N': the UI shows it as unknown until a defender spots it.
+    """The drone's name in the event log, as the page names it: Mapper, Defender N, else
+    Drone N (the target too: the UI shows it as unknown until a defender spots it)."""
+    if view.get('mapper'):
+        return 'Mapper'
+    if view.get('defender'):
+        return f"Defender {view['id']}"
     return f"Drone {view['id']}"
 
 

@@ -27,6 +27,8 @@ from swarm_backend.scenarios.common import PKG, REPO
 
 FPS = 25
 FULL, PREVIEW = (1920, 1080), (960, 540)
+DEFAULT_FULL = FULL  # a story's size: replaces FULL for its build
+DEFAULT_FPS = FPS  # and its fps, FPS
 FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
 FONT_BOLD = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
 FADE = 0.4            # seconds of fade in and out per scene
@@ -92,7 +94,7 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
     newer than what it was cut from."""
     cache = folder / 'cache' / ('preview' if preview else 'full')
     cache.mkdir(parents=True, exist_ok=True)
-    out = cache / f'{key}_{start:.2f}_{end:.2f}.mp4'
+    out = cache / f'{key}_{start:.2f}_{end:.2f}{"" if FPS == DEFAULT_FPS else f"_{FPS}fps"}.mp4'
     src = source_file(folder, key)
     if out.exists() and out.stat().st_mtime > src.stat().st_mtime:
         return out
@@ -117,7 +119,7 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
                '--angle', key[len('cam_'):], '--start', f'{start:.3f}', '--duration', dur]
     elif key == 'screen':
         cmd = [sys.executable, str(SCREEN_PY), 'cut', str(folder), '--start', f'{start:.3f}',
-               '--duration', dur]
+               '--duration', dur, '--fps', str(FPS)]
     else:
         raise CutError(f'unknown source {key}')
     res = subprocess.run(cmd + ['--out', str(out)], cwd=PKG, capture_output=True, text=True)
@@ -130,11 +132,14 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
 
 # ---- encoding ---------------------------------------------------------------------------------
 
-def _panel(label: str, w: int, h: int) -> str:
-    return (f'scale={w}:{h}:force_original_aspect_ratio=decrease,'
-            f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,'
-            f"drawtext=fontfile={FONT}:text='{text(label)}':x=w-tw-14:y=12:fontsize={max(14, h // 26)}:"
-            f'fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8')
+def _panel(label: str | None, w: int, h: int) -> str:
+    """Scale and pad a source to w x h, with its label in the corner (none for None)."""
+    fit = (f'scale={w}:{h}:force_original_aspect_ratio=decrease,'
+           f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1')
+    if label is None:
+        return fit
+    return (f"{fit},drawtext=fontfile={FONT}:text='{text(label)}':x=w-tw-14:y=12:"
+            f'fontsize={max(14, h // 26)}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8')
 
 
 def label_filters(r: Resolved, H: int, x0: str = '24', y0: int = 0, offset: float = 0.0) -> str:
@@ -167,20 +172,26 @@ def scene_clip(r: Resolved, cuts: dict, out: Path, preview: bool, label: str | N
                    '-i', str(path)]
         attacker = r.take.attacker if r.take else None
         setup = r.take.facts.get('setup') if r.take else None
+        name = None if s.plain else label or role_label(role, attacker, setup)
         parts.append(f'[{k}:v]fps={FPS},setpts=(PTS-STARTPTS)/{s.speed},'
-                     f'{_panel(label or role_label(role, attacker, setup), *size)}[p{k}]')
+                     f'{_panel(name, *size)}[p{k}]')
     pins = ''.join(f'[p{k}]' for k in range(len(s.show)))
     body = {'full': f'{pins}null',
             'side': f'{pins}hstack=inputs=2,pad={W}:{H}:0:(oh-ih)/2:color=black',
             'grid': f'{pins}xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0'}[s.layout]
     fs = H // 27
+    if s.plain:  # only the pictures: the scenes run on into each other
+        overlay = ''
+    else:
+        overlay = (
+            f"{label_filters(r, H) if extra is None else extra},"
+            f"drawtext=fontfile={FONT_BOLD}:text='{text(s.caption or '')}':x=(w-tw)/2:y=h-th-{H // 30}:"
+            f'fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw={H // 70},'
+            f"drawtext=fontfile={FONT}:text='{text(f'sim {r.start:.0f}-{r.end:.0f} s')}':"
+            f'x=w-tw-{H // 45}:y=h-th-{H // 25}:fontsize={H // 45}:fontcolor=white@0.8,'
+            f'fade=t=in:st=0:d={FADE},fade=t=out:st={max(0.0, length - FADE):.3f}:d={FADE}')
     parts.append(
-        f'{body},trim=duration={length:.3f},setpts=PTS-STARTPTS{label_filters(r, H) if extra is None else extra},'
-        f"drawtext=fontfile={FONT_BOLD}:text='{text(s.caption or '')}':x=(w-tw)/2:y=h-th-{H // 30}:"
-        f'fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw={H // 70},'
-        f"drawtext=fontfile={FONT}:text='{text(f'sim {r.start:.0f}-{r.end:.0f} s')}':"
-        f'x=w-tw-{H // 45}:y=h-th-{H // 25}:fontsize={H // 45}:fontcolor=white@0.8,'
-        f'fade=t=in:st=0:d={FADE},fade=t=out:st={max(0.0, length - FADE):.3f}:d={FADE},'
+        f'{body},trim=duration={length:.3f},setpts=PTS-STARTPTS{overlay},'
         f'format=yuv420p,setsar=1[out]')
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', *inputs, '-filter_complex', ';'.join(parts),
@@ -462,6 +473,9 @@ def build(folder: Path, story_path: Path, preview: bool = False, skip_missing: b
     except StoryError as e:
         print(f'Story: {e}')
         raise SystemExit(1) from None
+    global FULL, FPS
+    FULL = story.size or DEFAULT_FULL  # e.g. 2560x1440: the UI film's own size, not scaled down
+    FPS = story.fps or DEFAULT_FPS  # e.g. 60: the UI film has more real frames per sim second
     takes = shoot_takes(folder)
     for run in {t.folder for t in takes}:
         save_takes(run, [t for t in takes if t.folder == run])

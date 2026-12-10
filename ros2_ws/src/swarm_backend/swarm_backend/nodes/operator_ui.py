@@ -40,6 +40,7 @@ from pathlib import Path
 
 from swarm_backend.config import DroneConfig, default_config_path, load_config
 from swarm_backend.explore.area import COMMAND_TOPIC as EXPLORE_COMMAND_TOPIC
+from swarm_backend.scenarios import guard_command
 from swarm_backend.explore.area import STATUS_TOPIC as EXPLORE_STATUS_TOPIC
 from swarm_backend.explore.area import DEFAULT_STOP_PCT, FINISHED, area_command
 from swarm_backend.ui.cubes import CubeStore
@@ -196,9 +197,12 @@ class OperatorUi:
 
     def __init__(self, node, drones: tuple[DroneConfig, ...], area: SearchArea,
                  hostile_ids: tuple[int, ...] = (), show_photo: bool = False,
+                 defender_ids: tuple[int, ...] = (),
                  saved_map: Path | None = None, data_dir: Path | None = None):
         """`hostile_ids`: the drones that play targets in the simulation (attack.target_ids,
         or attack.target_id); the page draws each as unknown until a defender spots it.
+        `defender_ids`: the surveillance defenders (surveillance.drone_ids); the page draws
+        them without their gimbal camera and flight trail.
         `show_photo`: draw the aerial photo under the map.
         `saved_map`: the colours file of the last mapping run, shown until a run sends cubes.
         `data_dir`: where the working map and the saved maps are (ros2_ws/data); without it
@@ -208,6 +212,7 @@ class OperatorUi:
 
         self._string = String
         self.hostile_ids = tuple(hostile_ids)
+        self.defender_ids = tuple(defender_ids)
         self.monitors = [DroneMonitor(node, d, hostile=d.id in self.hostile_ids) for d in drones]
         self.show_photo = show_photo
         self.cubes = CubeStore()  # the 3D map's cubes, from explore/map_colors.py
@@ -224,7 +229,13 @@ class OperatorUi:
         # Not latched: an exploration node started later must not fly an old area by itself.
         self._node = node
         self._explore_pub = node.create_publisher(String, EXPLORE_COMMAND_TOPIC, 10)
+        # The Defend button: to the mapping guard scenario (scenarios/mapping_guard.py), if one runs.
+        self._defend_pub = node.create_publisher(String, guard_command.TOPIC, 10)
+        self.defend_sent = 0  # how many times Defend was pressed
         self.explore_status = None  # the exploration node's last /explore/status, parsed
+        # A map area sent while no exploration node listened: sent again once one does
+        # (only what the operator sent in this session; an older area never flies by itself).
+        self._map_pending = False
         node.create_subscription(String, EXPLORE_STATUS_TOPIC, self._on_explore_status, latched)
         from std_msgs.msg import UInt8MultiArray
         from swarm_backend.explore.map_colors import CUBES_TOPIC, FULL_TOPIC
@@ -293,8 +304,12 @@ class OperatorUi:
         models = self.models
         for view in views:
             view['hostile'] = view['id'] in self.hostile_ids
+            view['defender'] = view['id'] in self.defender_ids
             view['model'] = models.get(view['id'])
             view['camera_hfov_deg'] = CAMERA_HFOV_DEG.get(view['model'])
+            # The lidar drone maps (explorenode flies it): the page calls it Mapper.
+            view['mapper'] = (not view['hostile'] and not view['defender']
+                              and 'lidar' in (view['model'] or ''))
         return views
 
     def _update_events(self) -> None:
@@ -308,6 +323,7 @@ class OperatorUi:
         now = time.monotonic()
         views = self._views(now)
         with self._lock:
+            self._send_pending_map_area()
             area = self.area.to_dict()
             map_area = self.map_area.to_dict()
             stop_pct = self.stop_pct
@@ -316,6 +332,8 @@ class OperatorUi:
         return {'search_area': area, 'map_area': map_area, 'stop_coverage_pct': stop_pct,
                 'maps': maps, 'drones': views,
                 'explore': self.explore(),
+                'defend': {'connected': self._defend_pub.get_subscription_count() > 0,
+                           'sent': self.defend_sent},
                 'map': background(STATIC_DIR, self.show_photo),
                 'events': events, 'uptime_s': round(now - self.started, 1)}
 
@@ -355,6 +373,24 @@ class OperatorUi:
                        + (f', stop at {self.stop_pct:g} % coverage' if m.shape else ''))
         return m
 
+    def defend(self, data: dict) -> dict:
+        """The Defend button: send the stored map area to the mapping guard scenario, whose
+        defenders then take off and hold its outline."""
+        if self._defend_pub.get_subscription_count() == 0:
+            raise ValueError('No mapping guard scenario is waiting (scenarios/mapping_guard.sh)')
+        with self._lock:
+            m = self.map_area
+            text = guard_command.defend_command(m.points, m.circle)  # ValueError: no area
+            centre, radius = guard_command.parse(text)
+            self._defend_pub.publish(self._string(data=text))
+            self.defend_sent += 1
+            self.events.add(time.monotonic() - self.started, 'operator', 'Defend the map area',
+                            detail=f'defenders to a circle of {radius:.0f} m')
+        self._log.info(f'Defend: circle of {radius:.0f} m round north {centre[0]:.0f}, '
+                       f'east {centre[1]:.0f}')
+        return {'radius_m': round(radius, 1), 'centre': [round(v, 1) for v in centre],
+                'sent': self.defend_sent}
+
     def choose_map(self, data: dict) -> dict:
         """The operator's choice of map (ui/map_library.py MapLibrary.choose). Refused while a
         mission flies, since it extends the working map."""
@@ -384,6 +420,18 @@ class OperatorUi:
         m = self.map_area
         self._explore_pub.publish(self._string(
             data=area_command(m.points, m.circle, stop_pct=self.stop_pct)))
+        self._map_pending = bool(m.shape) and self._explore_pub.get_subscription_count() == 0
+
+    def _send_pending_map_area(self) -> None:
+        """Send a map area stored while no exploration node listened, once one does. Call
+        with the lock held."""
+        if not self._map_pending or self._explore_pub.get_subscription_count() == 0:
+            return
+        self._publish_map_area()
+        self.events.add(time.monotonic() - self.started, 'operator',
+                        f'Map area revision {self.map_area.revision} sent to the mapping planner',
+                        detail='it was stored while no mapping planner ran')
+        self._log.info(f'Map area {self.map_area.revision} sent: a mapping planner is up now')
 
     def _on_explore_status(self, msg) -> None:
         try:
@@ -428,7 +476,8 @@ def make_handler(ui):
     cubes and show_photo, like OperatorUi."""
     setters = {'/api/search_area': lambda ui, data: ui.set_search_area(data),
                '/api/map_area': lambda ui, data: ui.set_map_area(data),
-               '/api/map_choice': lambda ui, data: ui.choose_map(data)}
+               '/api/map_choice': lambda ui, data: ui.choose_map(data),
+               '/api/defend': lambda ui, data: ui.defend(data)}
 
     class Handler(BaseHTTPRequestHandler):
 
@@ -551,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     rclpy.init()
     node = rclpy.create_node('operator_ui')
     ui = OperatorUi(node, config.drones, area, hostile_ids=config.hostile_ids,
+                    defender_ids=tuple(config.surveillance.drone_ids),
                     show_photo=args.show_photo, saved_map=args.map_colors.resolve(),
                     data_dir=args.data.resolve())
     server = ThreadingHTTPServer(('0.0.0.0', args.port), make_handler(ui))

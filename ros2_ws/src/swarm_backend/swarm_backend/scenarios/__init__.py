@@ -17,4 +17,5 @@ Their configs (YAML) and shell launchers are in scenarios/ next to the package.
 SCENARIOS = {
     'attack': ('swarm_backend.scenarios.attack', True),
     'baseline_eval': ('swarm_backend.scenarios.baseline_eval', True),
+    'mapping_guard': ('swarm_backend.scenarios.mapping_guard', True),
 }
