@@ -157,6 +157,9 @@ class SurveillanceConfig:
     # Each defender faces straight out from the base along its slot (nose and lost-target
     # search) instead of the threat heading; always so on the full circle (arc.facing_deg).
     face_outward: bool = False
+    helpers: bool = False  # B4: start with rule 1 (one engager per target); set true for helpers
+    switch_penalty_m: float = 25.0  # hysteresis before rotating an engager to a nearer target
+    switch_lock_m: float = 50.0  # an engager this close to its target finishes its intercept
 
 
 @dataclass(frozen=True)

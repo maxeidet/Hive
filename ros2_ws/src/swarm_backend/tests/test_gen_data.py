@@ -129,3 +129,82 @@ def test_targets_use_the_given_widths_and_stay_in_step():
     for (kind, size, at, *_), width in zip(spots, [2.1, 0.47]):
         distance = math.dist(at, (0.0, 0.0, 60.0))
         assert F * width / distance == pytest.approx(size, rel=1e-6)
+
+
+# ----- shadows -----
+
+def test_shadow_falls_away_from_the_sun_on_the_ground():
+    light = {'elevation_deg': 45.0, 'azimuth_deg': 90.0}  # sun in the east
+    north, east, up = gen_data.shadow_on_ground((10.0, 20.0, 30.0), light)
+    assert up == 0.0 and abs(north - 10.0) < 1e-9
+    assert abs(east - (20.0 - 30.0)) < 1e-6  # 30 m up at 45 degrees: 30 m to the west
+
+
+def test_ground_point_meets_the_ground_and_not_the_sky():
+    camera = {'north': 0.0, 'east': 0.0, 'up': 50.0, 'heading': 0.0,
+              'pitch': math.radians(-45.0)}
+    (north, east, up), dist = gen_data.ground_point(camera, gen_data.WIDTH / 2, gen_data.HEIGHT_PX / 2)
+    assert up == 0.0 and abs(north - 50.0) < 1e-6 and abs(east) < 1e-6
+    assert abs(dist - 50.0 * math.sqrt(2)) < 1e-6
+    camera['pitch'] = math.radians(20.0)
+    assert gen_data.ground_point(camera, gen_data.WIDTH / 2, 0.0) is None
+
+
+def test_shadow_only_spots_have_the_shadow_in_view_and_the_drone_out():
+    found = 0
+    for seed in range(60):
+        rng = random.Random(seed)
+        camera = gen_data.camera_pose(rng, (-80.0, 12.0), gen_data.OPEN_RING, (20.0, 70.0))
+        light = gen_data.sun(rng, (8.0, 75.0), min_strength=0.6)
+        at = gen_data.shadow_only_spot(rng, camera, light, 0.6, min_radius=gen_data.FOREST_R)
+        if at is None:
+            continue
+        found += 1
+        shadow = gen_data.shadow_on_ground(at, light)
+        assert gen_data.in_frame(camera, shadow, 11.0)
+        assert not gen_data.in_frame(camera, at)
+        assert math.dist((camera['north'], camera['east'], camera['up']), shadow) <= gen_data.SHADOW_RANGE + 1e-6
+        assert math.hypot(shadow[0], shadow[1]) >= gen_data.FOREST_R - 1e-6
+    assert found > 10
+
+
+def test_targets_accept_turns_places_down():
+    rng = random.Random(1)
+    camera = gen_data.camera_pose(rng)
+    assert all(t is None for t in gen_data.targets(rng, camera, [DRONE, DRONE], accept=lambda k, at: False))
+
+
+def test_sun_azimuth_skip_and_elevation_range():
+    rng = random.Random(3)
+    for _ in range(300):
+        light = gen_data.sun(rng, (10.0, 40.0), azimuth_skip=(150.0, 210.0), min_strength=0.6)
+        assert 10.0 <= light['elevation_deg'] <= 40.0
+        assert not 150.0 <= light['azimuth_deg'] < 210.0
+        assert min(light['diffuse']) >= 0.6 * 0.55 - 1e-3  # shadows stay visible: never dim
+
+
+def test_modes_follow_the_shares():
+    import argparse
+    args = argparse.Namespace(no_shadows=False, empty=0.15, shadow_only=0.25, shadow_share=0.45)
+    rng = random.Random(0)
+    modes = [gen_data.choose_mode(rng, args) for _ in range(4000)]
+    share = {m: modes.count(m) / len(modes) for m in set(modes)}
+    assert abs(share['drone_shadow'] - 0.45) < 0.04 and abs(share['shadow_only'] - 0.25) < 0.04
+    assert abs(share['empty'] - 0.15) < 0.04 and abs(share['other'] - 0.15) < 0.04
+    args.no_shadows = True
+    assert {gen_data.choose_mode(rng, args) for _ in range(200)} == {'empty', 'other'}
+
+
+def test_resume_continues_after_the_last_complete_image(tmp_path):
+    out = tmp_path / 'r01'
+    assert gen_data.prepare_run(out) == 0
+    for i in range(3):
+        (out / 'images' / f'r01_{i:05d}.png').write_text('x')
+        (out / 'labels' / f'r01_{i:05d}.txt').write_text('')
+    for i in range(2):  # the third image has no meta: written only partly
+        (out / 'meta' / f'r01_{i:05d}.json').write_text('{}')
+    assert gen_data.prepare_run(out) is None  # without --resume a used run is refused
+    assert gen_data.prepare_run(out, resume=True) == 2
+    assert not (out / 'images' / 'r01_00002.png').exists()
+    (out / 'DONE').touch()
+    assert gen_data.prepare_run(out, resume=True) == -1

@@ -29,6 +29,7 @@ from swarm_backend.detect.camera import CameraModel
 
 POSITION_TOPIC = 'detection/target_position'
 OFFSET_TOPIC = 'detection/target_offset'
+TRACKS_TOPIC = 'detection/tracks'
 FRAME_ID = 'world_ned'  # header.frame_id of target_position
 MIN_RANGE_M = 0.1  # a noisy distance is never shorter than this
 

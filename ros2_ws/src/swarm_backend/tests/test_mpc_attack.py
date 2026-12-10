@@ -52,8 +52,12 @@ def test_make_attack_gives_pursuit_or_mpc():
 
 def test_a_patrol_flies_the_mpc_on_the_detection_that_made_it_engage():
     patrol, drone, inbox, clock = mpc_patrol()
-    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
+    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0)))
     run(patrol.step, drone, clock, 0.5, inbox, (20.0, 5.0, 0.0))
+    assert patrol.mode is Mode.PATROL  # sighting reported; does not start on its own
+    assert len(patrol.take_sightings()) == 5
+    patrol.apply(Order(2, Mode.ENGAGE, 'T1'))
+    patrol.step()
     assert patrol.mode is Mode.ENGAGE
     assert isinstance(patrol.attack, MpcAttack)
     assert patrol.attack.state is State.ATTACK

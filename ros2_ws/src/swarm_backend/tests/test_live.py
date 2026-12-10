@@ -95,6 +95,49 @@ def test_lock_without_directions_still_holds_and_times_out():
     assert lock.update([track(2, 300)], 1.5, lambda t, p: None).id == 2
 
 
+def test_assigned_lock_picks_target_in_order_even_when_other_scores_higher():
+    lock = TargetLock(assign_gate_deg=15.0)
+    # Defender at origin; target T1 is at +20 deg (score 80), T2 is at -20 deg (score 300).
+    lock.set_assignment(
+        target_id='T1',
+        position=(100.0 * math.cos(math.radians(20)), 100.0 * math.sin(math.radians(20)), 0.0),
+        velocity=(0.0, 0.0, 0.0),
+        stamp=0.0,
+    )
+    tracks, direction = lock_tracks((1, 80, 20, True), (2, 300, -20, True))
+    picked = lock.update(tracks, 0.1, direction, own_position=(0.0, 0.0, 0.0))
+    assert picked is not None and picked.id == 1
+    assert lock.update(tracks, 0.2, direction, own_position=(0.0, 0.0, 0.0)).id == 1
+
+
+def test_assigned_lock_for_drone_not_in_view_does_not_lock_onto_another():
+    lock = TargetLock(assign_gate_deg=15.0)
+    # Assigned target is at +30 deg (not in view); unrelated target at -20 deg scores 300.
+    lock.set_assignment(
+        target_id='T1',
+        position=(100.0 * math.cos(math.radians(30)), 100.0 * math.sin(math.radians(30)), 0.0),
+        velocity=(0.0, 0.0, 0.0),
+        stamp=0.0,
+    )
+    tracks, direction = lock_tracks((2, 300, -20, True))
+    assert lock.update(tracks, 0.1, direction, own_position=(0.0, 0.0, 0.0)) is None
+    assert lock.locked_id is None
+
+
+def test_assigned_lock_uses_track_id_and_resets_when_target_changes():
+    lock = TargetLock(assign_gate_deg=15.0)
+    lock.set_assignment(target_id='T1', track_id=1)
+    tracks, direction = lock_tracks((1, 50, 20, True), (2, 300, -20, True))
+    assert lock.update(tracks, 0.1, direction, own_position=(0.0, 0.0, 0.0)).id == 1
+    # Reassigned to a different target_id T2 at -20 deg: releases T1's track and locks onto T2.
+    lock.set_assignment(
+        target_id='T2',
+        position=(100.0 * math.cos(math.radians(-20)), 100.0 * math.sin(math.radians(-20)), 0.0),
+        stamp=0.2,
+    )
+    assert lock.update(tracks, 0.2, direction, own_position=(0.0, 0.0, 0.0)).id == 2
+
+
 def _with(tracks_and_direction, stamp):
     tracks, direction = tracks_and_direction
     return tracks, stamp, direction
@@ -447,3 +490,49 @@ def test_save_draws_without_a_viewer_and_only_when_due(monkeypatch, tmp_path):
     assert debug_call(live, monkeypatch, stamp=10.0) == []  # not due: 0.5 s < save_every
     assert debug_call(live, monkeypatch, stamp=11.0) == [1]
     assert live.sent == [] and len(list(tmp_path.glob('*_boxes.png'))) == 1
+
+
+def test_publish_tracks_sends_only_confirmed_non_friendly_tracks_at_tracks_rate():
+    from types import SimpleNamespace
+
+    from swarm_backend.detect.camera import CameraModel
+    from swarm_backend.detect.live import MIN_RANGE_STD_M, LiveDetector
+    from swarm_backend.swarm.friendlies import Friendly, FriendlyBook
+    from swarm_backend.swarm.messages import decode_tracks
+
+    camera = CameraModel()
+    axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))  # looking north, level
+    live = LiveDetector.__new__(LiveDetector)
+    live.drone_id, live.detector_name = 1, 'yolo'
+    live.tracks_rate_hz, live._last_tracks = 5.0, -math.inf
+    live.friendly, live.suspect = {2: 0}, {3: 4}
+    live.friend_book = FriendlyBook()
+    live.friend_book.update(1.0, [Friendly(1, (60.0, 0.0, -40.0), (0.0, 0.0, 0.0))])
+    live.px4 = None
+    sent = []
+    live._String = lambda data: data
+    live._tracks_pub = SimpleNamespace(publish=sent.append)
+
+    t_confirmed = Track(1, (640.0, 360.0), Detection(636, 356, 8, 8, 0.9), confirmed=True)
+    t_friendly = Track(2, (500.0, 360.0), Detection(496, 356, 8, 8, 0.9), confirmed=True)
+    t_suspect = Track(3, (700.0, 360.0), Detection(696, 356, 8, 8, 0.9), confirmed=True)
+    t_tentative = Track(4, (400.0, 360.0), Detection(396, 356, 8, 8, 0.5), confirmed=False)
+    t_confirmed_2 = Track(5, (800.0, 360.0), Detection(796, 356, 10, 10, 0.8), confirmed=True)
+
+    filtered = [t for t in [t_confirmed, t_friendly, t_suspect, t_tentative, t_confirmed_2]
+                if t.id not in live.friendly and t.id not in live.suspect]
+    live._publish_tracks(filtered, camera, axes, 1.0)
+    assert len(sent) == 1
+    decoded = decode_tracks(sent[0])
+    assert decoded.drone_id == 1 and decoded.stamp == 1.0
+    assert decoded.origin == pytest.approx((60.0, 0.0, -40.0))
+    assert [o.track_id for o in decoded.tracks] == [1, 5]
+    assert decoded.tracks[0].direction == pytest.approx((1.0, 0.0, 0.0), abs=1e-2)
+    assert decoded.tracks[0].range_std_m == pytest.approx(
+        max(MIN_RANGE_STD_M, 0.3 * decoded.tracks[0].range_m))
+
+    # Rate-limited: 0.05 s later (< 0.2 s) sends nothing; 0.2 s later sends again.
+    live._publish_tracks(filtered, camera, axes, 1.05)
+    assert len(sent) == 1
+    live._publish_tracks(filtered, camera, axes, 1.2)
+    assert len(sent) == 2

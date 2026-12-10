@@ -70,12 +70,31 @@ def test_a_confirmed_detection_is_reported_with_its_world_position():
     assert patrol.take_sightings() == []
 
 
-def test_a_drone_that_may_start_turns_on_the_target_at_once():
+def test_a_sighting_in_patrol_sends_sighting_and_does_not_start_an_engagement():
     patrol, drone, inbox, clock = make()
     patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
     run(patrol, drone, clock, 0.3, inbox, (20.0, 5.0, 0.0))
-    assert patrol.mode is Mode.ENGAGE
-    assert drone.mode == 'velocity'
+    assert patrol.mode is Mode.PATROL
+    assert len(patrol.take_sightings()) == 3
+    assert drone.mode != 'velocity'
+
+
+def test_a_detection_in_return_gives_a_sighting_unless_friendly():
+    patrol, drone, inbox, clock = make()
+    drone.position = (120.0, 0.0, -20.0)
+    patrol.apply(Order(2, Mode.ENGAGE, 'T1'))
+    patrol.apply(Order(2, Mode.RETURN))
+    assert patrol.mode is Mode.RETURN
+    # A detection at another defender's position is ignored.
+    patrol.note_friend(3, (140.0, 5.0, -20.0), now=clock[0])
+    run(patrol, drone, clock, 0.2, inbox, (20.0, 5.0, 0.0))
+    assert patrol.take_sightings() == []
+    # A detection of a hostile (away from neighbours) in RETURN is reported.
+    run(patrol, drone, clock, 1.0, inbox, (30.0, 0.0, 0.0))
+    sightings = patrol.take_sightings()
+    assert len(sightings) == 10
+    assert sightings[-1].confirmed
+    assert patrol.mode is Mode.RETURN
 
 
 def test_hold_sweeps_but_neither_reports_nor_attacks():
@@ -88,7 +107,7 @@ def test_hold_sweeps_but_neither_reports_nor_attacks():
     assert patrol._phi != phi  # still sweeping
     patrol.hold = False  # the run starts: what it sees now counts, from the first image
     run(patrol, drone, clock, 0.3, inbox, (20.0, 5.0, 0.0))
-    assert patrol.mode is Mode.ENGAGE
+    assert patrol.mode is Mode.PATROL
     assert not patrol.take_sightings()[0].confirmed
 
 
@@ -159,7 +178,7 @@ def test_an_old_detection_is_not_a_sighting():
     run(patrol, drone, clock, 3.0)
     inbox.put_position((20.0, 5.0, 0.0), 0.5, 0.5)  # arrives late: 2.5 s old
     run(patrol, drone, clock, 0.3)
-    assert patrol.mode is Mode.PATROL
+    assert patrol.mode is Mode.PATROL and patrol.take_sightings() == []
 
 
 def test_a_detection_where_another_defender_is_is_friendly():
@@ -215,3 +234,64 @@ def test_with_face_outward_an_arc_drone_faces_along_its_slot_too():
     patrol, drone, *_ = make(slot=0, **half)  # -75 deg
     assert drone.yaw == pytest.approx(math.radians(-75.0))
     assert patrol.attack_config.search_heading_deg == pytest.approx(-75.0)
+
+
+def test_patrol_forwards_non_friendly_tracks_and_fills_origin():
+    from swarm_backend.swarm.messages import TrackObservation, TracksMsg
+
+    clock = [1.0]
+    drone = SimDrone(2, (60.0, 0.0, -40.0))
+    patrol = PatrolAction(drone, DetectionInbox(), AttackConfig(), CONFIG, 1, lambda: clock[0],
+                          report_tracks=True)
+    patrol.start()
+    patrol.note_friend(3, (60.0, 30.0, -40.0), now=1.0)
+    msg = TracksMsg(2, 1.0, (
+        TrackObservation(1, (0.0, 1.0, 0.0), 30.0, 9.0, True),  # on friend 3
+        TrackObservation(2, (1.0, 0.0, 0.0), 100.0, 30.0, True),  # hostile
+    ), origin=None)
+    patrol.observe_tracks(msg, 1.0)
+    forwarded = patrol.take_tracks()
+    assert len(forwarded) == 1
+    assert forwarded[0].origin == pytest.approx((60.0, 0.0, -40.0))
+    assert [t.track_id for t in forwarded[0].tracks] == [2]
+    assert patrol.take_sightings() == []  # no duplicate SightingMsg when report_tracks=True
+    patrol.hold = True
+    patrol.observe_tracks(msg, 1.1)
+    assert patrol.take_tracks() == []
+
+
+def test_engage_with_target_position_searches_toward_predicted_position():
+    patrol, drone, inbox, clock = make()
+    drone.position = (60.0, 0.0, -40.0)
+    patrol.apply(Order(
+        2, Mode.ENGAGE, 'T1',
+        target_position=(120.0, 60.0, -40.0),
+        target_velocity=(-4.0, 0.0, 0.0),
+        stamp=0.0,
+    ))
+    run(patrol, drone, clock, 0.2)
+    assert drone.mode == 'velocity'
+    vx, vy, _ = drone.command
+    assert vx > 0 and vy > 0  # flying toward (120, 60, -40) from (60, 0, -40)
+    assert drone.gimbal_aim is not None
+
+
+def test_observe_tracks_filters_distant_friendly_even_with_large_range_error():
+    from swarm_backend.swarm.messages import TrackObservation, TracksMsg
+
+    clock = [1.0]
+    drone = SimDrone(1, (0.0, 0.0, -40.0))
+    patrol = PatrolAction(drone, DetectionInbox(), AttackConfig(), CONFIG, 0, lambda: clock[0],
+                          report_tracks=True)
+    patrol.start()
+    # Friendly drone 2 is 100 m north; box-size range reports 140 m (40 m error > FRIENDLY_GATE_M),
+    # which would have slipped past Euclidean matching without the LOS friendly_for check.
+    patrol.note_friend(2, (0.0, 100.0, -40.0), now=1.0)
+    msg = TracksMsg(1, 1.0, (
+        TrackObservation(1, (0.0, 1.0, 0.0), 140.0, 12.0, True),
+        TrackObservation(2, (1.0, 0.0, 0.0), 140.0, 12.0, True),
+    ), origin=None)
+    patrol.observe_tracks(msg, 1.0)
+    forwarded = patrol.take_tracks()
+    assert len(forwarded) == 1
+    assert [t.track_id for t in forwarded[0].tracks] == [2]

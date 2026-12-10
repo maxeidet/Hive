@@ -19,7 +19,7 @@ from std_msgs.msg import String
 from swarm_backend.config import default_config_path, load_config
 from swarm_backend.swarm import messages as msgs
 from swarm_backend.intercept.attack import DetectionInbox
-from swarm_backend.intercept.detection import OFFSET_TOPIC, POSITION_TOPIC, topic
+from swarm_backend.intercept.detection import OFFSET_TOPIC, POSITION_TOPIC, TRACKS_TOPIC, topic
 from swarm_backend.intercept.mpc_attack import GUIDANCE, make_attack
 from swarm_backend.swarm.patrol import STALE_DETECTION_S, PatrolAction
 from swarm_backend.nodes.attack_node import (
@@ -57,17 +57,21 @@ class PatrolNode:
             self.drone, self.inbox, swarm_config.attack, self.config, slot, self.clock,
             make_attack=lambda guard, attack: make_attack(
                 guidance, self.drone, self.inbox, attack, swarm_config.intercept,
-                self.clock, guard=guard, keep_recent_s=STALE_DETECTION_S))
+                self.clock, guard=guard, keep_recent_s=STALE_DETECTION_S),
+            report_tracks=True)
         node.create_subscription(PointStamped, topic(drone_id, POSITION_TOPIC),
                                  self._on_position, 10)
         node.create_subscription(Vector3Stamped, topic(drone_id, OFFSET_TOPIC),
                                  self._on_offset, 10)
+        node.create_subscription(String, topic(drone_id, TRACKS_TOPIC),
+                                 self._on_tracks, 10)
         node.create_subscription(String, msgs.ASSIGNMENT_TOPIC, self._on_order, 10)
         node.create_subscription(String, msgs.STATUS_TOPIC, self._on_friend_status, 10)
         self._dropped_stamp: float | None = None  # a detection that was another defender
         self._pending_offset = None  # (offset, stamp, received) waiting for its position
         self.friendly_drops = 0
         self._sightings = node.create_publisher(String, msgs.SIGHTING_TOPIC, 10)
+        self._tracks = node.create_publisher(String, msgs.TRACKS_TOPIC, 10)
         self._status = node.create_publisher(String, msgs.STATUS_TOPIC, 10)
         self._events = node.create_publisher(String, msgs.EVENT_TOPIC, 10)
         self._reporter = AttackReporter(node, drone_id, self.clock)  # for the operator UI
@@ -80,6 +84,8 @@ class PatrolNode:
             self._reporter.publish(self.patrol.attack)
         for s in self.patrol.take_sightings():
             self._sightings.publish(String(data=msgs.encode_sighting(s)))
+        for t in self.patrol.take_tracks():
+            self._tracks.publish(String(data=msgs.encode_tracks(t)))
         for e in self.patrol.take_events():
             self.log.info(f'drone {self.drone.id}: {e.kind}')
             self._events.publish(String(data=msgs.encode_event(e)))
@@ -88,6 +94,12 @@ class PatrolNode:
         status = self.patrol.status()
         if status is not None and self.patrol.running:
             self._status.publish(String(data=msgs.encode_status(status)))
+
+    def _on_tracks(self, msg) -> None:
+        now = self.clock()
+        if now is None:
+            return
+        self.patrol.observe_tracks(msgs.decode_tracks(msg.data), now)
 
     def _on_order(self, msg) -> None:
         order = msgs.decode_order(msg.data)

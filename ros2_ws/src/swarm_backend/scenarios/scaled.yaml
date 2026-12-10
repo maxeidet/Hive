@@ -101,9 +101,9 @@ surveillance:
   sweep_deg_s: 30.0
   leash_m: 400.0
   close_radius_m: 100.0
-  reserve: 1                # the base station's rules are kept as they are (one in reserve
-                            # for the whole half circle), to see how they scale
-  resweep_delay_s: 10.0
+  reserve: 0                # no drone held back against waves of up to 6 hostiles; returning
+                            # defenders also count as available
+  resweep_delay_s: 0.0      # sweep immediately when back at the slot
   confirmed_hits: 10
   contact_m: 3.0
   gate_m: 15.0
