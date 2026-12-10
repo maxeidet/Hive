@@ -92,7 +92,7 @@ def nodes(context):
         # A lidar that sees all around (x500_lidar_360): no turning, and wait at each goal for a
         # steady scan. The lidar sees 60 deg up and further down than ALL_AROUND_VFOV.
         overrides |= all_around_overrides(float(arg('map_range')))
-        bridge_args += ['--hold-yaw', '--gimbal-down', '--settle', '0.8',
+        bridge_args += ['--hold-yaw', '--gimbal-down', '--settle', '0.3',
                         '--sweep-every', '3']
     if center:
         bridge_args += ['--start', *center.split(',')]
@@ -151,7 +151,7 @@ def generate_launch_description():
         DeclareLaunchArgument('drone_id', default_value='0', description='PX4 instance number'),
         DeclareLaunchArgument('alt', default_value='2.0',
                               description='take-off altitude in metres, where DAEP starts'),
-        DeclareLaunchArgument('lead', default_value='2.0',
+        DeclareLaunchArgument('lead', default_value='4.0',
                               description='how far ahead of the drone its setpoint runs, metres; '
                                           'about its speed in m/s'),
         DeclareLaunchArgument('all_around', default_value='false',

@@ -268,6 +268,23 @@ def drone_home(spawn_ned, ref, origin) -> tuple[float, float, float]:
     return (north, east, spawn_ned[2])
 
 
+# The gimbal camera's horizontal field of view by Gazebo model, for the camera cone in the UI.
+# x500_gimbal and its cam20 copy: 2.0 rad (detect/camera.py GIMBAL_HFOV); x500_lidar_360's
+# gimbal_search: 60 deg (docker/drone_collisions.py SEARCH_HFOV). Others have no gimbal camera.
+CAMERA_HFOV_DEG = {'x500_gimbal': 114.6, 'x500_gimbal_cam20': 114.6, 'x500_lidar_360': 60.0}
+
+
+def drone_models(gz_topics, model_topic) -> dict[int, str]:
+    """PX4 instance id -> Gazebo model (x500_lidar_360, ...), from Gazebo's topic list;
+    model_topic: sensor_view.MODEL_TOPIC."""
+    models = {}
+    for topic in gz_topics:
+        m = model_topic.match(topic)
+        if m:
+            models[int(m['id'])] = m['model']
+    return models
+
+
 def drone_view(drone_id: int, position, velocity, attitude, gimbal_q, gimbal_earth_frame: bool,
                armed: bool | None, nav_state: str | None, age_s: float | None) -> dict:
     """One drone as the UI shows it. Any input may be None while PX4 has not sent it yet.

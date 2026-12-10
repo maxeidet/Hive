@@ -316,3 +316,14 @@ def test_the_preview_keeps_the_stop_coverage_for_the_page(tmp_path):
     assert ui.state()['map_area']['shape'] == 'circle'
     ui.set_map_area({'points': []})  # a Clear keeps it
     assert ui.state()['stop_coverage_pct'] == 65.0
+
+
+def test_drone_models_from_gazebo_topics_give_each_camera_its_field_of_view():
+    from swarm_backend.sim.sensor_view import MODEL_TOPIC
+    from swarm_backend.ui.model import CAMERA_HFOV_DEG, drone_models
+    topics = ['/clock', '/world/hive_forest/model/x500_lidar_360_0/link/base_link/sensor/imu/imu',
+              '/world/hive_forest/model/x500_gimbal_2/link/camera_link/sensor/camera/image',
+              '/world/hive_forest/model/x500_hostile_4/link/base_link/sensor/imu/imu']
+    models = drone_models(topics, MODEL_TOPIC)
+    assert models == {0: 'x500_lidar_360', 2: 'x500_gimbal', 4: 'x500_hostile'}
+    assert [CAMERA_HFOV_DEG.get(models[i]) for i in (0, 2, 4)] == [60.0, 114.6, None]

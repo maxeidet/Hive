@@ -406,7 +406,7 @@
   const POLL_MS = 200;
   const STALE_S = 2.0;           // no PX4 message for this long: drone shown greyed out (STALE_S in operator_ui.py)
   const TRAIL_S = 10;            // gimbal heading history shown
-  const CAMERA_HFOV_DEG = 114.6; // gz_x500_gimbal: 2.0 rad (detect/camera.py)
+  const CAMERA_HFOV_DEG = 114.6; // gz_x500_gimbal: 2.0 rad (detect/camera.py); a drone's own camera_hfov_deg wins
   const TARGET_TRAIL_S = 20;     // where the attack saw the target, shown this long
   const VELOCITY_LEAD_S = 2;     // the commanded velocity arrow: where the drone is in 2 s
   const HISTORY = 120;           // sparkline samples, one per poll: 24 s
@@ -636,7 +636,8 @@
       ctx.lineCap = 'butt'; ctx.globalAlpha = dim;
       if (gh != null && !d.hostile) {
         ctx.beginPath(); ctx.moveTo(x, y);
-        ctx.arc(x, y, fovLen, rad(gh - CAMERA_HFOV_DEG / 2 - 90), rad(gh + CAMERA_HFOV_DEG / 2 - 90)); ctx.closePath();
+        const hfov = d.camera_hfov_deg || CAMERA_HFOV_DEG;  // the mapping drone's camera is 60 deg
+        ctx.arc(x, y, fovLen, rad(gh - hfov / 2 - 90), rad(gh + hfov / 2 - 90)); ctx.closePath();
         const fg = ctx.createRadialGradient(x, y, 0, x, y, fovLen);
         fg.addColorStop(0, 'rgba(92,200,255,.22)'); fg.addColorStop(1, 'rgba(92,200,255,0)');
         ctx.fillStyle = fg; ctx.fill();
@@ -784,7 +785,9 @@
     const shown = server.drones.filter(d => d.north != null && d.altitude != null);
     const sc = scanShown();
     cubes.scene.setScene(shown.map(d => { const [north, east] = pos(d);
-      return { id: d.id, north, east, altitude: d.altitude, heading_deg: ang(d, 'heading_deg'), color: trackColor(d) }; }),
+      return { id: d.id, north, east, altitude: d.altitude, heading_deg: ang(d, 'heading_deg'), color: trackColor(d),
+               gimbal_heading_deg: d.hostile ? null : ang(d, 'gimbal_heading_deg'), gimbal_pitch_deg: d.gimbal_pitch_deg,
+               camera_hfov_deg: d.camera_hfov_deg || (d.gimbal_heading_deg != null ? CAMERA_HFOV_DEG : null) }; }),
       sc ? { shape: sc.shape, points: sc.points } : null);
     cubes.scene.draw(view, W, H, tilted);
     if (!tilted) return;

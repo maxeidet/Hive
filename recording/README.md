@@ -152,6 +152,37 @@ Stories in this folder: `default.yaml` (one run), `compare.yaml` (a shoot with p
 
 ---
 
+## A 3D mapping run: `record.sh --mapping`
+
+You draw the area yourself; the film shows the operator UI, the drone's gimbal camera and the
+RViz voxel map side by side, all on sim time.
+
+```bash
+recording/record.sh --mapping                       # lidar drone in hive_forest
+recording/video.sh mapping --preview                # check it: preview_mapping.mp4, 540 px
+recording/video.sh mapping --speed 2                # the film: mapping.mp4, 1080 px high
+```
+
+1. `record.sh --mapping` starts the sim (drone 0 = `gz_x500_lidar_360`, world `hive_forest`;
+   `--model`, `--world` change them), the UI, `explorenode`, RViz with the gimbal camera
+   (`view 0`, which also bridges `/camera/image`), RViz with the voxel map (`mapview`), and
+   the UI in kiosk mode on the leftmost monitor (filmed into `screen.mkv`).
+2. The RViz voxel map window (title `daep_map_0.rviz`) is filmed where it opens, into
+   `screen_rviz.mkv`. Don't move or cover it (it opens on the monitor without the UI). The gimbal camera is recorded from its topic into
+   `gimbal.mkv` (`debugrec --topic /camera/image --name gimbal`), so its RViz window may be
+   covered.
+3. In the kiosk UI: Map area tab, choose the map (a blank one to start from nothing), draw
+   the area, press Send, and press T for the 3D view if you like.
+4. When explorenode reports the mission over (done, failed or stopped), the run waits 10 s
+   and stops everything in order. Ctrl-C stops it earlier.
+
+`video.sh mapping` starts the film when all three recordings run and ends it when the first
+one stops (`--start S`, `--end S` in sim time to choose). Layout: the UI on top, the gimbal
+camera and the voxel map side by side below it (`--layout side`: the UI on the left, the two
+on the right). `--speed X` plays it faster.
+
+---
+
 ## Many runs: `shoot.sh`
 
 ```bash

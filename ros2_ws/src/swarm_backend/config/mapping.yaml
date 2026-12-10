@@ -1,0 +1,16 @@
+# 3D mapping runs (recording/record.sh --mapping, mount-backend.sh explorenode): one drone,
+# drone 0 with the lidar and the gimbal camera (gz_x500_lidar_360, started with the world by
+# start-stellar.sh -m). Everything else as in swarm.yaml (the defaults in config.py).
+#
+#   SWARM_CONFIG=/workspace/ros2_ws/src/swarm_backend/config/mapping.yaml ./mount-backend.sh ui
+
+drones:
+  - id: 0
+    spawn_pose: [0.0, 0.0, 0.0]
+    model: gz_x500_lidar_360
+
+# No hostile in a mapping run. The attack section always names a target (default drone 0,
+# which the operator UI would then show as an unknown target), so it names one that no
+# mapping run flies.
+attack:
+  target_id: 99

@@ -31,6 +31,11 @@
 #                                        into RUN/screen.mkv until Ctrl-C (recording/screen.py)
 #   screen-cut --start S --duration D [RUN]
 #                                        that film on sim time: RUN/screen_<S>.mp4
+#   mapping [--speed X] [--preview] [--layout stack|side] [RUN]
+#                                        a mapping run (record.sh --mapping): the UI, the gimbal
+#                                        camera and the RViz voxel map (below the UI, or --layout
+#                                        side: beside it), on sim time:
+#                                        RUN/mapping.mp4 (recording/mapping_video.py)
 #   compose --ui F --gazebo F [--layout pip|side|stack] [--gz-offset S] [--out F] [RUN]
 #                                        file names are relative to the run folder
 #   compress IN OUT [MB] [WIDTH]         two-pass H.264 to a target size; paths relative to the
@@ -91,7 +96,7 @@ split_run() {  # sets RUN and ARGS from "$@"
   RUN=""; ARGS=()
   while [ $# -gt 0 ]; do
     case "$1" in
-      --plain|--fullscreen|-v|--verbose) ARGS+=("$1"); shift ;;
+      --plain|--fullscreen|--preview|-v|--verbose) ARGS+=("$1"); shift ;;
       -*) ARGS+=("$1" "$2"); shift 2 ;;
       *) RUN="$1"; shift ;;
     esac
@@ -220,7 +225,11 @@ CFG
     XA="${XAUTHORITY:-$HOME/.Xauthority}"
     XARGS=(-e "DISPLAY=$DISPLAY" -v /tmp/.X11-unix:/tmp/.X11-unix)
     [ -f "$XA" ] && XARGS+=(-e XAUTHORITY=/tmp/.Xauthority -v "$XA":/tmp/.Xauthority:ro)
-    docker run --rm -it --name px4-gazebo-vnc-screen --ipc=host -e NO_VNC=1 "${XARGS[@]}" \
+    # One container per film (--name), so the UI and RViz can be filmed at the same time.
+    SNAME=screen
+    for ((i = 0; i < ${#ARGS[@]}; i++)); do [ "${ARGS[$i]}" = --name ] && SNAME="${ARGS[$((i + 1))]}"; done
+    CNAME=px4-gazebo-vnc-screen; [ "$SNAME" = screen ] || CNAME="px4-gazebo-vnc-$SNAME"
+    docker run --rm -it --name "$CNAME" --ipc=host -e NO_VNC=1 "${XARGS[@]}" \
       -v "$REPO":/workspace "$IMAGE" python3 /workspace/recording/screen.py record "/workspace/$RUNS/$RUN" "${ARGS[@]}"
     ;;
 
@@ -229,6 +238,13 @@ CFG
     RUN=$(run_dir "$RUN")
     C=$(container); [ "$C" = "$TEMP" ] && trap stop_temp EXIT
     docker exec "$C" python3 /workspace/recording/screen.py cut "/workspace/$RUNS/$RUN" "${ARGS[@]}"
+    ;;
+
+  mapping)
+    split_run "$@"
+    RUN=$(run_dir "$RUN")
+    C=$(container); [ "$C" = "$TEMP" ] && trap stop_temp EXIT
+    docker exec "$C" python3 /workspace/recording/mapping_video.py "/workspace/$RUNS/$RUN" "${ARGS[@]}"
     ;;
 
   compose)

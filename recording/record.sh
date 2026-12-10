@@ -6,6 +6,7 @@
 #   recording/record.sh --screen --watch scenarios/trial.sh 1     also film the UI, show Gazebo
 #   recording/record.sh --name head-on --cameras attacker_watch ./mount-backend.sh attacktest
 #   recording/record.sh --dry-run scenarios/trial.sh 1             print what it would do
+#   recording/record.sh --mapping                                  a 3D mapping run (below)
 #
 # SCENARIO runs from ros2_ws/src/swarm_backend/ (scenarios/..., ./mount-backend.sh ...).
 # `idle 60` runs no scenario: only the cameras record, 60 s (e.g. --cameras base_orbit).
@@ -25,6 +26,17 @@
 #   --reuse-sim          use the sim a --keep-sim run left running (shoot.sh); its Gazebo
 #                        log stays in that first run's gz/
 #   --pair ID            this run is one side of a baseline/ours pair (shoot.sh compare:)
+#   --model MODEL        drone 0's model (start-stellar.sh -m; default gz_x500)
+#   --mapping            a 3D mapping run, no SCENARIO: drone 0 is a gz_x500_lidar_360 in
+#                        hive_forest (change with --model, --world). Starts explorenode, RViz
+#                        with the gimbal camera (view 0) and RViz with the voxel map (mapview),
+#                        and the UI in kiosk mode on the leftmost monitor. Records the UI
+#                        (screen.mkv), the RViz voxel map window (screen_rviz.mkv) and the
+#                        gimbal camera (gimbal.mkv), all on sim time: leave the RViz window
+#                        where it opens, uncovered. You draw an area in the
+#                        UI and press Send; when the drone has mapped it and landed (explorenode
+#                        reports done, failed or stopped) the run stops, or on Ctrl-C. Cut with
+#                        recording/video.sh mapping. No YOLO, no live cameras.
 #   --dry-run            print every step (start, wait, stop, check), run nothing
 #
 # Everything runs in the tmux session hive-rec, one window per part, each logging to
@@ -44,12 +56,14 @@ CONTAINER="px4-gazebo-vnc"
 CONFIG="${SWARM_CONFIG:-$PKG/scenarios/surveillance.yaml}"
 
 NAME="$(date +%Y%m%d-%H%M%S)"
-WORLD=""; SCREEN=0; WATCH=0; YOLO=1; CAMERAS="attacker_watch"; EXPORT=""; KEEP_SIM=0; KEEP_NEXT=0; DRY=0; REUSE=0; PAIR=""
+WORLD=""; MODEL=""; MAPPING=0; SCREEN=0; WATCH=0; YOLO=1; CAMERAS="attacker_watch"; EXPORT=""; KEEP_SIM=0; KEEP_NEXT=0; DRY=0; REUSE=0; PAIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="$2"; shift 2 ;;
     --screen) SCREEN=1; shift ;;
     --world) WORLD="$2"; shift 2 ;;
+    --model) MODEL="$2"; shift 2 ;;
+    --mapping) MAPPING=1; shift ;;
     --watch) WATCH=1; shift ;;
     --cameras) CAMERAS="$2"; shift 2 ;;
     --no-cameras) CAMERAS=""; shift ;;
@@ -67,6 +81,14 @@ done
 if [ -n "$WORLD" ] && [ "$REUSE" = 1 ]; then
   echo "--world does not apply with --reuse-sim: the kept sim runs the world it was started with."
   exit 1
+fi
+if [ "$MAPPING" = 1 ]; then
+  [ $# -eq 0 ] || { echo "--mapping takes no SCENARIO: you send the area from the operator UI."; exit 1; }
+  [ "$REUSE" = 0 ] || { echo "--mapping starts its own sim (no --reuse-sim)."; exit 1; }
+  MODEL="${MODEL:-gz_x500_lidar_360}"; WORLD="${WORLD:-hive_forest}"
+  SCREEN=1; YOLO=0; CAMERAS=""
+  CONFIG="${SWARM_CONFIG:-$PKG/config/mapping.yaml}"
+  set -- mapping
 fi
 if [ $# -eq 0 ]; then
   echo "Which scenario? recording/record.sh [OPTIONS] SCENARIO [ARGS] (see --help)"
@@ -148,6 +170,8 @@ stop_part() {
     session) how="tmux kill-session -t $SESSION" ;;
     browser) how="close the browser window" ;;
     screen) how="Ctrl-C, wait up to 30 s, then kill, then docker rm -f px4-gazebo-vnc-screen" ;;
+    rviz) how="Ctrl-C, wait up to 30 s, then kill, then docker rm -f px4-gazebo-vnc-screen_rviz" ;;
+    explore) how="Ctrl-C (a drone still flying is flown back and landed), wait up to 60 s"; wait=60 ;;
     *) how="Ctrl-C, wait up to 30 s, then kill" ;;
   esac
   if [ "$KEEP_SIM" = 1 ] && { [ "$part" = sim ] || [ "$part" = session ]; }; then
@@ -175,10 +199,11 @@ stop_part() {
   tmux kill-window -t "$SESSION:$part" 2>/dev/null
   # `video.sh screen` is a `docker run -it`: killing its client leaves the container running.
   [ "$part" = screen ] && docker rm -f px4-gazebo-vnc-screen >/dev/null 2>&1
+  [ "$part" = rviz ] && docker rm -f px4-gazebo-vnc-screen_rviz >/dev/null 2>&1
   return 0
 }
 
-STOP_ORDER=(scenario cams yolo screen browser poses ui sim)
+STOP_ORDER=(scenario gimbal rviz cams yolo screen browser awake mapview camview explore poses ui sim)
 stop_all() {
   [ "$STOPPING" = 1 ] && return
   STOPPING=1
@@ -230,6 +255,7 @@ health() {
   fi
   for a in $ANGLES; do check "cam_$a.mkv" 1; done
   [ "$SCREEN" = 1 ] && check screen.mkv 1
+  if [ "$MAPPING" = 1 ]; then check screen_rviz.mkv 1; check gimbal.mkv 1; fi
   return 0
 }
 
@@ -253,6 +279,11 @@ if [ "$DRY" = 0 ]; then
       exit 1
     fi
   fi
+  if [ "$SCREEN" = 1 ] && gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver \
+       --method org.gnome.ScreenSaver.GetActive 2>/dev/null | grep -q true; then
+    echo "The screen is locked or blank (screen saver): the screen films would be black. Unlock it first."
+    exit 1
+  fi
   mkdir -p "$LOGS"
   say "Recording $SCENARIO into $RUN (watch with: tmux attach -t $SESSION)"
 fi
@@ -267,14 +298,18 @@ else
   else tmux new-session -d -s "$SESSION" -n main "sleep infinity"; fi
   STARTED+=(session)
   SIM="RECORD_RUN=$NAME docker/start-stellar.sh --record"
-  [ "$WATCH" = 0 ] && SIM="$SIM --headless"
+  # Mapping: the RViz windows must open on this screen (with --headless they go to the
+  # container's own display, :1, where nobody sees them), but Gazebo stays without a window.
+  if [ "$MAPPING" = 1 ] && [ "$WATCH" = 0 ]; then SIM="$SIM --native-gui --no-gazebo-gui"
+  elif [ "$WATCH" = 0 ]; then SIM="$SIM --headless"; fi
   [ -n "$WORLD" ] && SIM="$SIM -w $WORLD"
+  [ -n "$MODEL" ] && SIM="$SIM -m $MODEL"
   start_part sim "$SIM"
   wait_log sim 'Recording this run to' 600
   wait_cmd sim "drone 0 connected to ROS" 600 dds_connected
 fi
 
-OPTIONS="{\"world\": \"${WORLD:-hive_base}\", \"screen\": $SCREEN, \"watch\": $WATCH, \"yolo\": $YOLO, \"cameras\": \"$CAMERAS\", \"pair\": \"$PAIR\"}"
+OPTIONS="{\"world\": \"${WORLD:-hive_base}\", \"model\": \"${MODEL:-gz_x500}\", \"mapping\": $MAPPING, \"screen\": $SCREEN, \"watch\": $WATCH, \"yolo\": $YOLO, \"cameras\": \"$CAMERAS\", \"pair\": \"$PAIR\"}"
 RUNINFO="docker exec -w $PKG $CONTAINER python3 -m swarm_backend.demo.runinfo write /workspace/$RUN --config $CONFIG --options '$OPTIONS' -- $SCENARIO"
 if [ "$DRY" = 1 ]; then echo "START runinfo: $RUNINFO"
 else
@@ -285,7 +320,7 @@ DEFENDER_IDS="<the defender ids in run.json>"
 if [ "$DRY" = 0 ]; then
   DEFENDER_IDS=$(docker exec "$CONTAINER" python3 -c "import json
 d = json.load(open('/workspace/$RUN/run.json'))
-print(' '.join(n.rsplit('_', 1)[1] for n in d['defenders']))")
+print(' '.join(n.rsplit('_', 1)[1] for n in d.get('defenders', [])))" 2>/dev/null)
 fi
 
 start_part ui "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh ui --record /workspace/$RUN"
@@ -293,7 +328,28 @@ wait_log ui 'Recording the UI on' 120
 start_part poses "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh posesrec --out /workspace/$RUN"
 wait_log poses 'Logging poses of' 120
 
+if [ "$MAPPING" = 1 ]; then
+  if [ ! -d "$REPO/ros2_ws/install/daep" ]; then
+    start_part daep "$SB/mount-backend.sh build-daep"
+    wait_log daep 'DAEP is built' 900
+  fi
+  start_part explore "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh explorenode"
+  wait_log explore 'Waiting for areas' 180
+  start_part camview "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh view 0"
+  wait_log camview 'RViz is opening' 120
+  start_part mapview "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh mapview 0"
+  wait_log mapview 'Blocks appear' 120
+  start_part gimbal "SWARM_CONFIG=$CONFIG $SB/mount-backend.sh debugrec --topic /camera/image --name gimbal --out /workspace/$RUN"
+  wait_log gimbal 'Recording the images on' 120
+  # Not file_grows: ffmpeg writes the file in 256 KB pieces, ~25 s apart at this frame size.
+  wait_log gimbal 'first image at sim time' 120
+fi
+
 if [ "$SCREEN" = 1 ]; then
+  # A screen film of a locked or blanked screen is black: keep it awake while the run films.
+  if command -v gnome-session-inhibit >/dev/null; then
+    start_part awake "gnome-session-inhibit --inhibit idle --reason 'Hive recording (record.sh)' --inhibit-only"
+  fi
   BROWSER=""
   for b in firefox chromium-browser chromium google-chrome; do command -v "$b" >/dev/null && { BROWSER="$b"; break; }; done
   [ "$DRY" = 1 ] && BROWSER="${BROWSER:-firefox}"
@@ -323,7 +379,43 @@ if [ "$SCREEN" = 1 ]; then
   if [ "$DRY" = 1 ]; then echo "WAIT browser: 5 s, still running"
   else sleep 5; ended browser && fail "the browser closed (log: $(log_of browser))"; fi
   start_part screen "recording/video.sh screen --region $MONITOR $NAME"
-  wait_cmd screen "screen.mkv growing" 30 file_grows screen.mkv
+  wait_log screen '^Filming ' 60  # not file_grows: a still screen is written rarely
+fi
+
+# The RViz voxel map is filmed from the screen too: where its window opened.
+rviz_window() {  # the X window id of the RViz window with PATTERN in its title
+  xwininfo -root -tree 2>/dev/null | awk -v p="$1" '$0 ~ p ".*RViz\"" && /\("rviz2"/ { print $1; exit }'
+}
+# Both RViz windows side by side on the rightmost monitor, away from the kiosk UI on the
+# leftmost one (GNOME opens them where the mouse pointer is, often behind the kiosk).
+place_rviz() {
+  local right x y
+  right=$(xrandr --listmonitors 2>/dev/null | awk 'NR > 1 { split($3, a, /[\/x+]/); print a[5], a[6] }' | sort -n | tail -1)
+  x=${right% *}; y=${right#* }
+  [ -n "$x" ] && [ "$x" -gt 0 ] || { say "One monitor only: leave the RViz voxel map window uncovered"; return; }
+  python3 "$REPO/recording/xmove.py" "$(rviz_window sensors_)" $((x + 40)) $((y + 320)) 2>/dev/null
+  python3 "$REPO/recording/xmove.py" "$(rviz_window daep_map)" $((x + 1320)) $((y + 320)) 2>/dev/null
+  sleep 2
+}
+rviz_region() {  # WxH+X+Y of the voxel map's RViz window (the one with daep_map in its title)
+  xwininfo -root -tree 2>/dev/null | awk '/daep_map.*RViz"/ && /\("rviz2"/ {
+    for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+-?[0-9]+\+-?[0-9]+$/) { split($i, g, "+"); size = g[1] }
+    print size $NF; exit }'
+}
+if [ "$MAPPING" = 1 ]; then
+  if [ "$DRY" = 1 ]; then
+    echo "WAIT rviz: the RViz voxel map window (title daep_map), then film where it is"
+    REGION="1200x800+2600+100"
+  else
+    for _ in $(seq 60); do [ -n "$(rviz_region)" ] && break; sleep 2; done
+    [ -n "$(rviz_region)" ] || fail "no RViz window with daep_map in its title (log: $(log_of mapview))"
+    sleep 3  # let the window manager place it
+    place_rviz
+    REGION=$(rviz_region)
+    say "Filming the RViz voxel map window where it is ($REGION): don't move or cover it."
+  fi
+  start_part rviz "recording/video.sh screen --name screen_rviz --region $REGION $NAME"
+  wait_log rviz '^Filming ' 60  # not file_grows: a still RViz picture is written rarely
 fi
 
 if [ "$YOLO" = 1 ]; then
@@ -344,6 +436,34 @@ LAST_LINE='Defenders back to their slots'
 AFTER_S=15
 sim_now() { tail -n 1 "$REPO/$RUN/ui.jsonl" 2>/dev/null | grep -o '"sim": *[0-9.]*' | grep -o '[0-9.]*$'; }
 
+if [ "$MAPPING" = 1 ]; then
+  # No scenario: the operator sends the area. Done when explorenode reports the mission over
+  # (after it started one), then a few seconds more so the film shows the landed drone.
+  if [ "$DRY" = 1 ]; then
+    echo "WAIT mapping: until explorenode logs 'Status: done|failed|stopped' after a start, then 10 s; every 5 s check that every part still runs"
+  else
+    say "Ready: draw the area in the operator UI (leftmost monitor) and press Send."
+    say "The run stops by itself once the drone has mapped it and landed. Ctrl-C stops it earlier."
+    STARTED_AT=""
+    while true; do
+      for p in "${STARTED[@]}"; do
+        [ "$p" = session ] || [ "$p" = daep ] && continue
+        ended "$p" && fail "$p stopped during the run (log: $(log_of "$p"))"
+      done
+      LOG="$(log_of explore)"
+      if [ -z "$STARTED_AT" ] && grep -aqE 'Status: (starting|taking_off|flying_to_area|exploring)' "$LOG"; then
+        STARTED_AT=$(grep -anE 'Status: (starting|taking_off|flying_to_area|exploring)' "$LOG" | head -1 | cut -d: -f1)
+        say "Mission started"
+      fi
+      if [ -n "$STARTED_AT" ] && tail -n +"$STARTED_AT" "$LOG" | grep -aqE 'Status: (done|failed|stopped)'; then
+        say "Mission over: $(tail -n +"$STARTED_AT" "$LOG" | grep -aoE 'Status: (done|failed|stopped).*' | head -1)"
+        sleep 10
+        break
+      fi
+      sleep 5
+    done
+  fi
+else
 start_part scenario "cd $SB && SWARM_CONFIG=$CONFIG $SCENARIO_CMD"
 if [ "$DRY" = 1 ]; then
   echo "WAIT scenario: until it ends; every 5 s check that every part still runs"
@@ -370,6 +490,7 @@ else
   done
   ended scenario && say "The scenario ended: $(tail -n 1 "$(log_of scenario)")"
 fi
+fi
 
 stop_all
 if [ "$DRY" = 1 ]; then
@@ -380,11 +501,11 @@ if [ "$DRY" = 1 ]; then
 fi
 health
 if [ "$DRY" = 1 ]; then
-  echo "START moments: recording/video.sh moments $NAME"
+  [ "$MAPPING" = 1 ] || echo "START moments: recording/video.sh moments $NAME"
   [ -n "$EXPORT" ] && echo "START export: copy $RUN to $EXPORT/$NAME (without gz/, cache/)"
   exit 0
 fi
-"$REPO/recording/video.sh" moments "$NAME" || true
+[ "$MAPPING" = 1 ] || "$REPO/recording/video.sh" moments "$NAME" || true
 if [ -n "$EXPORT" ]; then
   mkdir -p "$EXPORT/$NAME"
   if command -v rsync >/dev/null; then rsync -a --exclude gz --exclude cache "$REPO/$RUN/" "$EXPORT/$NAME/"
@@ -392,4 +513,5 @@ if [ -n "$EXPORT" ]; then
   say "Copied to $EXPORT/$NAME"
 fi
 if [ "$BAD" = 1 ]; then say "Some recordings are missing (✗ above): see $LOGS"; exit 1; fi
-say "Ready to cut: recording/video.sh final --preview $NAME"
+if [ "$MAPPING" = 1 ]; then say "Ready to cut: recording/video.sh mapping --preview $NAME"
+else say "Ready to cut: recording/video.sh final --preview $NAME"; fi

@@ -44,8 +44,9 @@ from swarm_backend.explore.area import STATUS_TOPIC as EXPLORE_STATUS_TOPIC
 from swarm_backend.explore.area import DEFAULT_STOP_PCT, FINISHED, area_command
 from swarm_backend.ui.cubes import CubeStore
 from swarm_backend.ui.map_library import CachedView, MapLibrary
-from swarm_backend.ui.model import (EventLog, MapArea, SearchArea, attack_view, drone_home,
-                                   background, drone_status, drone_view, sdf_origin,
+from swarm_backend.ui.model import (CAMERA_HFOV_DEG, EventLog, MapArea, SearchArea, attack_view,
+                                   background, drone_home, drone_models, drone_status, drone_view,
+                                   sdf_origin,
                                    split_stop_coverage, update_map_area, update_search_area,
                                    world_origin)
 from swarm_backend.ui.replay import Recorder
@@ -237,6 +238,7 @@ class OperatorUi:
             self._load_saved_map(saved_map)
         self.world = None  # the running Gazebo world's name, once known
         self.world_latlon = None  # (lat, lon) of its (0, 0), from its SDF
+        self.models = {}  # drone id -> its Gazebo model, for its camera's field of view
         self._publish_area()
         node.create_timer(1.0 / EVENT_RATE_HZ, self._update_events)
         threading.Thread(target=self._watch_world, daemon=True).start()
@@ -258,11 +260,16 @@ class OperatorUi:
         estimated from the spawn points in the config, which puts every drone off by the
         difference when they were started with another config."""
         from swarm_backend.sim.birds import world_name
+        from swarm_backend.sim.sensor_view import MODEL_TOPIC, gz_topics
         while True:
             try:
                 world = world_name()
             except (RuntimeError, OSError, subprocess.SubprocessError):
                 world = None
+            try:
+                self.models = drone_models(gz_topics(), MODEL_TOPIC)
+            except (OSError, subprocess.SubprocessError):
+                pass  # Gazebo restarting: keep the last ones
             if world is not None and world != self.world:
                 try:
                     latlon = sdf_origin((WORLDS_DIR / f'{world}.sdf').read_text())
@@ -283,8 +290,11 @@ class OperatorUi:
         for m in self.monitors:
             m.origin = origin
         views = [m.view(now) for m in self.monitors]
+        models = self.models
         for view in views:
             view['hostile'] = view['id'] in self.hostile_ids
+            view['model'] = models.get(view['id'])
+            view['camera_hfov_deg'] = CAMERA_HFOV_DEG.get(view['model'])
         return views
 
     def _update_events(self) -> None:

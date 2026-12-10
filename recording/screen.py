@@ -7,7 +7,8 @@ the GPU, and without it the page's blurred panels never finished a frame.)
 record  (`recording/video.sh screen`, during the run, in a container of its own with the host's
         IPC namespace: x11grab's shared-memory images (MIT-SHM) fail in the sim container)
     Click the browser window that shows http://localhost:8090 (or give --region). ffmpeg
-    films that part of the screen at 25 fps into data/recordings/<run>/screen.mkv until
+    films that part of the screen at 25 fps into data/recordings/<run>/screen.mkv (--name N:
+    N.mkv, to film a second window at the same time, e.g. RViz) until
     Ctrl-C. Every frame is stamped with the computer's clock (x11grab + -copyts), and
     `ui --record` saves the computer's clock next to the sim time, so the two line up
     exactly. Keep the window where it is and uncovered while it films.
@@ -86,6 +87,7 @@ def record_command(display: str, region: tuple[int, int, int, int], fps: int, ou
 
 
 def record(args) -> int:
+    args.name = getattr(args, 'name', 'screen')
     display = os.environ.get('DISPLAY')
     if not display:
         raise SystemExit('No DISPLAY: run `video.sh screen` in a terminal on this computer\'s desktop.')
@@ -94,8 +96,8 @@ def record(args) -> int:
                                             check=True).stdout)
     else:
         region = even(parse_region(args.region) if args.region else pick_window())
-    out = args.run / 'screen.mkv'
-    (args.run / 'screen.json').write_text(json.dumps(
+    out = args.run / f'{args.name}.mkv'
+    (args.run / f'{args.name}.json').write_text(json.dumps(
         {'display': display, 'region': region, 'fps': args.fps}, indent=1) + '\n')
     x, y, w, h = region
     print(f'Filming {w}x{h} at ({x}, {y}) of {display} into {out}. Keep the window there and '
@@ -170,11 +172,13 @@ def cut_command(src: Path, out: Path, offset: float, wall_len: float, duration: 
 
 
 def cut(args) -> int:
-    src = args.run / 'screen.mkv'
+    args.name = getattr(args, 'name', 'screen')
+    src = args.run / f'{args.name}.mkv'
     ui = args.run / 'ui.jsonl'
     start_wall = first_frame_wall(src)
     if start_wall is None:
-        raise SystemExit(f'No screen recording in {args.run}: run `video.sh screen` during the run.')
+        raise SystemExit(f'No screen recording {args.name}.mkv in {args.run}: run `video.sh screen` '
+                         'during the run.')
     if not ui.exists():
         raise SystemExit(f'No {ui}: the screen recording is put on sim time with the UI '
                          'recording, so `ui --record auto` has to run too.')
@@ -185,7 +189,7 @@ def cut(args) -> int:
     if offset < 0:
         raise SystemExit(f'The screen recording starts {-offset:.1f} s after sim time '
                          f'{args.start:g}: use a later --start.')
-    out = args.out or args.run / f'screen_{args.start:g}.mp4'
+    out = args.out or args.run / f'{args.name}_{args.start:g}.mp4'
     subprocess.run(cut_command(src, out, offset, w1 - w0, args.duration), check=True)
     print(f'Wrote {out}: sim time {args.start:g} to {args.start + args.duration:g} s '
           f'({w1 - w0:.1f} s on the computer\'s clock)')
@@ -201,11 +205,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument('--fullscreen', action='store_true',
                    help='the whole screen, no click (recording/record.sh --screen)')
     r.add_argument('--fps', type=int, default=FPS)
+    r.add_argument('--name', default='screen',
+                   help='<name>.mkv (default screen); another name films a second window at the '
+                        'same time, e.g. screen_rviz for RViz')
     c = sub.add_parser('cut')
     c.add_argument('run', type=Path, help='the run folder')
     c.add_argument('--start', type=float, required=True, help='sim time of the first frame')
     c.add_argument('--duration', type=float, required=True, help='sim seconds')
     c.add_argument('--out', type=Path)
+    c.add_argument('--name', default='screen', help='which film: <name>.mkv (default screen)')
     args = p.parse_args(argv)
     return record(args) if args.cmd == 'record' else cut(args)
 

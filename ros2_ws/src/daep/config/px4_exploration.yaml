@@ -139,7 +139,7 @@
     # Drone parameters (Used for the DAEP-agent)
     drone_height: 0.1 #NOT USED, see System/bbx/z
     drone_width: 0.4  #NOT USSED, see System/bbx/x
-    drone_linear_velocity: 2.0 #m/s, the bridge with --lead 2 flies at about this speed
+    drone_linear_velocity: 4.0 #m/s, matches the bridge's --lead 4 (on short hops the drone stays slower)
     drone_angular_velocity: 1.0 #rad/s
     rotating_while_walking: true # If true, the robot can rotate while walking (spot can do this), impacts time estimation
 
