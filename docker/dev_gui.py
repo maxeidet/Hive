@@ -69,7 +69,7 @@ RELEASES_URL = 'https://github.com/maxeidet/Hive/releases/download'
 
 WEIGHTS = [
     # (release tag, file, folder under models/)
-    ('model-shadow', 'yolo26n-shadow-1280.onnx', 'yolo26n-shadow'),
+    ('YOLO26n_shadows', 'yolo26n-shadow-1280.onnx', 'yolo26n-shadow'),
 ]
 
 MAX_LINES = 5000  # log lines kept per job
