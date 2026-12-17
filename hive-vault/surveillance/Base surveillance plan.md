@@ -88,7 +88,7 @@ Later, for realism: add delay and lost messages, like the fake detector's errors
 3. **On a miss:** the drone is sent back if it still exists. A new drone is sent only if the target is still on its way in.
 4. **The last drone:** it is held back until the target is confirmed and close to the base. At that point it is better to use it than to save it.
 5. **Several targets:** each target gets one drone.
-6. **Who starts the attack:** the drone that sees the target turns toward it at once (as the report says), and the base station confirms or calls it back.
+6. **Who starts the attack:** originally the detecting drone turned at once; **changed (A1, Dec 2026):** a defender reports sightings and engages only on an `ENGAGE` order from the base station.
 7. **Call-off:** an attacker turns back when it is more than 1000 m from the base or when it loses the target.
 
 ### Proposal: the rules in detail

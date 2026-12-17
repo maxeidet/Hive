@@ -4,7 +4,7 @@ This folder turns a Hive scenario (e.g. `scenarios/trial.sh 1`) into a demo vide
 commands: **`record.sh`** records a run, **`video.sh final`** cuts it into a film from a
 **story file**. Every recording is put on Gazebo's **simulation time**, so all the pictures
 line up to the frame, and the story names **moments** (`first_sighting`, `hit`, ...) instead of
-times, so any run cuts itself. Design: `hive-vault/Recording - smoother demo videos (design).md`.
+times, so any run cuts itself. Design: `hive-vault/recording/Recording - smoother demo videos (design).md`.
 
 What a run records (`record.sh` starts all of it):
 
@@ -16,7 +16,7 @@ What a run records (`record.sh` starts all of it):
 | Poses | every drone's, bird's and camera's true pose, 25 Hz | `mount-backend.sh posesrec` | `poses.jsonl` |
 | YOLO views | each defender's camera with the boxes and tracks drawn | `mount-backend.sh debugrec` | `debug_d<ID>.mkv` |
 | Live cameras | third-person views from invisible cameras that follow the action | `mount-backend.sh camrec` | `cam_<angle>.mkv` |
-| UI film (`--screen`, optional) | the operator UI, filmed from the screen | `video.sh screen --fullscreen` | `screen.mkv` |
+| UI film (`--screen`, optional) | the operator UI, filmed from the screen | `video.sh screen --region <leftmost monitor>` | `screen.mkv` |
 
 The **tactical map** (`map`) is drawn afterwards from the poses and UI states, so it needs no
 recorder and is always there. **`data/` is not in git and not backed up: copy what you keep
@@ -48,11 +48,16 @@ each only when the one before is ready, then flies the scenario, stops everythin
 checks the run folder (✓ / ✗ per file). It prints the run's takes and `Ready to cut: ...`.
 
 - Watch what is happening: `tmux attach -t hive-rec` (one window per part; detach with
-  `Ctrl-b d`). Add `--watch` to see Gazebo's window too.
-- `--screen` also films the operator UI (opens your browser in kiosk mode, films the whole
-  screen: leave the computer alone while it runs).
-- `--name head-on` names the folder; `--cameras attacker_watch` (one camera: the sim slows down
-  less), `--no-cameras`, `--no-yolo`; `--export /media/usb` copies the run off the machine.
+  `Ctrl-b d`). `--watch` shows Gazebo's window too, but costs a lot: with the window open
+  the cameras are not rendered on the GPU and the sim ran at 0.17x (24 Nov; headless 0.67x),
+  slow enough that the scenario counted the defenders as lost. Watch the UI instead
+  (http://localhost:8090).
+- `--screen` also films the operator UI: it opens your browser in kiosk mode on the leftmost
+  monitor and films only that monitor, so a terminal on another monitor stays usable. Leave
+  that monitor alone while it runs.
+- `--name head-on` names the folder. One live camera by default, the chase camera
+  (`attacker_watch`): every camera slows the sim. `--cameras attacker_watch,arc_side` adds the wide
+  shot, `--no-cameras`, `--no-yolo`; `--export /media/usb` copies the run off the machine.
 - `--dry-run` prints every step it would take. Ctrl-C stops everything in order.
 - Any scenario works: `recording/record.sh ./mount-backend.sh attacktest --runs 3`.
 
@@ -108,7 +113,10 @@ scenes:
 
 **Sources**: `map` (tactical map), `ui` (screen film, only with `--screen`), `yolo` (the
 attacker's YOLO view), `yolo:<id>` (a fixed defender's), `chase` (`cam_attacker_watch`), `wide`
-(`cam_arc_side`), `cam:<angle>` (any other recorded camera).
+(`cam_arc_side`), `cam:<angle>` (any other recorded camera). **Alternatives**: `ui|map` shows the first
+one the run recorded that the scene does not show yet, so a story uses the UI film when the run has
+one (`--screen`) and the wide shot when it was recorded, and still cuts without them (the map, or a
+graph: `"wide|map|plot:range"`). Quote an entry with a `:` in it.
 
 **Facts** (in `takes.json`, on the end card): hit, attacker, range at first sighting, release to
 sighting, sighting to hit, closest pass, setup, the share of the engagement the chase camera kept
@@ -136,11 +144,42 @@ target in frame), a number in a single run, or `<run>/<k>` in a shoot (`head-on-
 **End cards**: `end_card: results` (the takes used), `end_card: compare` (the pairs used, plus
 `evidence: data/baseline_eval`: the earlier Gazebo evaluation's hit rates as bars).
 
-**Outputs** of `final`: the film, one clip per scene, a subtitle file (`.srt`) next to the film;
-`--burn-subtitles` also writes `<film>_subtitled.mp4`; `--stills` writes `stills_<story>.pdf` (one
+**Outputs** of `final`: the film, one clip per scene, a subtitle file (`.srt`) next to the film,
+for slides or a player's subtitle track (the captions are already drawn in the film); `--stills` writes `stills_<story>.pdf` (one
 frame per scene) and a GIF of every scene with "hit" in its caption (480 px, at most 8 s).
 
 Stories in this folder: `default.yaml` (one run), `compare.yaml` (a shoot with pairs).
+
+---
+
+## A 3D mapping run: `record.sh --mapping`
+
+You draw the area yourself; the film shows the operator UI, the drone's gimbal camera and the
+RViz voxel map side by side, all on sim time.
+
+```bash
+recording/record.sh --mapping                       # lidar drone in hive_forest
+recording/video.sh mapping --preview                # check it: preview_mapping.mp4, 540 px
+recording/video.sh mapping --speed 2                # the film: mapping.mp4, 1080 px high
+```
+
+1. `record.sh --mapping` starts the sim (drone 0 = `gz_x500_lidar_360`, world `hive_forest`;
+   `--model`, `--world` change them), the UI, `explorenode`, RViz with the gimbal camera
+   (`view 0`, which also bridges `/camera/image`), RViz with the voxel map (`mapview`), and
+   the UI in kiosk mode on the leftmost monitor (filmed into `screen.mkv`).
+2. The RViz voxel map window (title `daep_map_0.rviz`) is filmed where it opens, into
+   `screen_rviz.mkv`. Don't move or cover it (it opens on the monitor without the UI). The gimbal camera is recorded from its topic into
+   `gimbal.mkv` (`debugrec --topic /camera/image --name gimbal`), so its RViz window may be
+   covered.
+3. In the kiosk UI: Map area tab, choose the map (a blank one to start from nothing), draw
+   the area, press Send, and press T for the 3D view if you like.
+4. When explorenode reports the mission over (done, failed or stopped), the run waits 10 s
+   and stops everything in order. Ctrl-C stops it earlier.
+
+`video.sh mapping` starts the film when all three recordings run and ends it when the first
+one stops (`--start S`, `--end S` in sim time to choose). Layout: the UI on top, the gimbal
+camera and the voxel map side by side below it (`--layout side`: the UI on the left, the two
+on the right). `--speed X` plays it faster.
 
 ---
 
@@ -249,7 +288,7 @@ again.
 
 **Angles** (`recording_config.json`, `replay_angles`). Positions are Gazebo ENU: x east, y
 north, z up. The defenders are `x500_gimbal_1..3`, left to right on the arc, 150 m north of the
-base at 40 m. The hostile is `x500_4`.
+base at 40 m. The hostile is `x500_hostile_4` (model gz_x500_hostile).
 
 | Angle | What |
 |---|---|

@@ -100,8 +100,8 @@ def test_pose_at_interpolates_between_logged_poses(tmp_path):
 def test_labels():
     lines, kind = cv.label_lines('x500_gimbal_3', {'id': 3, 'status': 'intercept',
                                                    'attack': {'range_m': 41.6}}, 'x500_4')
-    assert lines == ['D3 defender', 'intercept  42 m'] and kind == 'engaged'
-    assert cv.label_lines('x500_4', None, 'x500_4') == (['D4 hostile'], 'hostile')
+    assert lines == ['Defender 3', 'intercept  est. 42 m'] and kind == 'engaged'
+    assert cv.label_lines('x500_4', None, 'x500_4') == (['Hostile 4'], 'hostile')
     assert cv.ascii_text('Drone 3 searching → intercept') == 'Drone 3 searching -> intercept'
 
 
@@ -116,7 +116,7 @@ def test_every_configured_live_angle_works(tmp_path):
     cfg = json.loads((Path(__file__).resolve().parents[4] / 'recording' / 'recording_config.json').read_text())
     t = Tracker(tuple(cfg['graveyard_enu']))
     t.update(poses(x500_gimbal_1=(-75.0, 130.0, 40.0), x500_gimbal_2=(0.0, 150.0, 40.0),
-                   x500_gimbal_3=(75.0, 130.0, 40.0), x500_4=(60.0, 260.0, 40.0)))
+                   x500_gimbal_3=(75.0, 130.0, 40.0), x500_hostile_4=(60.0, 260.0, 40.0)))
     for name, spec in cfg['replay_angles'].items():
         d = Director(name, spec, cfg['defenders'], cfg['hostile'], cfg['live_camera']['smooth_s'])
         assert d.step(t, 0.0, 0.0) is not None, name
@@ -152,3 +152,63 @@ def test_orbit_goal_circles():
     a0, a1, a2 = (math.atan2(c[1], c[0]) for c, _ in goals)
     assert math.remainder(a1 - a0, 2 * math.pi) == pytest.approx(math.pi / 2)
     assert abs(math.remainder(a2 - a0, 2 * math.pi)) == pytest.approx(math.pi)
+
+
+# --- birds: green in the clips (Demo scenarios plan, Task 3) ---------------------------------
+
+def test_bird_label():
+    assert cv.label_lines('bird_3', None, 'x500_4') == (['bird'], 'bird')
+    assert cv.COLOURS['bird'] == (80, 200, 80)
+
+
+def test_birds_are_labelled_models():
+    assert cv.labelled_model('bird_1') and cv.labelled_model('x500_gimbal_2')
+    assert cv.labelled_model('flock_2', birds_prefix='flock_')
+    assert not cv.labelled_model('rec_cam_attacker_watch') and not cv.labelled_model('ground_plane')
+
+
+def test_overlay_labels_birds_green():
+    np = pytest.importorskip('numpy')
+    img = np.zeros((H, W, 3), np.uint8)
+    cam = (0.0, 0.0, 0.0)
+    cv.draw_overlay(img, (cam, look_at(cam, (20.0, 0.0, 0.0))), {'bird_1': (20.0, 0.0, 0.0)}, {},
+                    'x500_4', HFOV, 0.0, None)
+    centre = img[H // 2 - 120:H // 2 + 60, W // 2 - 120:W // 2 + 120].reshape(-1, 3).astype(int)
+    assert (np.abs(centre - np.array((80, 200, 80))).sum(axis=1) < 30).any()
+
+
+# --- two hostiles (Demo scenarios plan, Task 8) ------------------------------------------------
+
+def test_attacker_nearest_any_hostile():
+    t = Tracker((450.0, -450.0))
+    d = Director('a', {'follow': '@attacker', 'offset': [-6.0, 0.0, 2.0], 'look_at_model': '@target'},
+                 DEF, ['x500_4', 'x500_5'], smooth_s=0.0)
+    t.update(poses(x500_gimbal_1=(-75.0, 130.0, 40.0), x500_gimbal_2=(0.0, 150.0, 40.0),
+                   x500_gimbal_3=(75.0, 130.0, 40.0), x500_4=(0.0, 400.0, 40.0),
+                   x500_5=(-90.0, 160.0, 40.0)))
+    d.step(t, 10.0, 0.04)
+    assert d.attacker == 'x500_gimbal_1'
+
+
+def test_target_watch_looks_at_the_nearest_hostile():
+    t = Tracker((450.0, -450.0))
+    t.update(poses(x500_gimbal_1=(0.0, 150.0, 40.0), x500_4=(300.0, 300.0, 40.0),
+                   x500_5=(0.0, 250.0, 40.0)))
+    d = Director('w', {'follow': 'x500_gimbal_1', 'offset': [-6.0, 0.0, 2.0], 'look_at_model': '@target'},
+                 DEF, ['x500_4', 'x500_5'], smooth_s=0.0)
+    cam, q = d.step(t, 0.0, 0.0)
+    u, v, _ = project(cam, q, (0.0, 250.0, 40.0), HFOV, W, H)
+    assert u == pytest.approx(W / 2) and v == pytest.approx(H / 2)
+
+
+def test_base_drone_labelled_base_only():
+    # Drone 0 stands in the base all run: "base", not "D0 base" and its status (landed).
+    assert cv.label_lines('x500_0', {'id': 0, 'status': 'landed', 'hostile': False}, 'x500_4') == \
+        (['base'], 'other')
+
+
+def test_mapper_labelled_mapper():
+    # The lidar drone the operator sends to map (ui.jsonl: mapper) is the Mapper, also as drone 0.
+    assert cv.label_lines('x500_lidar_360_0', {'id': 0, 'status': 'flying', 'hostile': False,
+                                               'mapper': True}, 'x500_hostile_5') == \
+        (['Mapper', 'flying'], 'defender')

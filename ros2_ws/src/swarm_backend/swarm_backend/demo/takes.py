@@ -25,21 +25,31 @@ from swarm_backend.ui.camera_video import load_poses, pose_at
 from swarm_backend.ui.replay import ReplayUi, load_recording
 
 MOMENTS = ('start', 'release', 'takeoff', 'first_sighting', 'intercept', 'hit', 'return',
-           'landed', 'end')
+           'landed', 'end',
+           # mapping guard, before the first take's end: the operator chose the map, sent the
+           # map area (Send) and the Mapper armed
+           'map_choice', 'send', 'mapping',
+           # two hostiles at once (baseline_eval --hostiles 2), in run.json's hostiles order;
+           # then `hit` is when the last one is down and `first_sighting` the earlier sighting
+           'first_sighting_1', 'first_sighting_2', 'hit_1', 'hit_2')
 TELEPORT_M = 50.0         # a jump this big between two pose rows: put in place
 GRAVEYARD_M = 30.0        # this close (x, y) to graveyard_enu: taken out
 RELEASE_MPS = 0.5         # moving at least this fast horizontally (not the climb)...
 RELEASE_HOLD_S = 1.0      # ...for this long: released
 HIT_M = 2.5               # a defender this close (attack.hit_radius 1.5 m + pose lag)...
 HIT_WINDOW_S = 0.5        # ...in this long before the hostile is taken out: a hit
+CONTACT_LOOKBACK_S = 30.0  # taken out later than that (a collision, slow clean-up): the contact counts
 CONFIG = REPO / 'recording' / 'recording_config.json'
 
-SIGHTING = re.compile(r'^Drone (\d+) sees the target')
-INTERCEPT = re.compile(r'^Drone (\d+) .*→ intercept$')
-HIT = re.compile(r'^Drone (\d+) hit the target')
-RETURN = re.compile(r'^Drone (\d+) back to searching')
-ARMED = re.compile(r'^Drone (\d+) armed$')
-LANDED = re.compile(r'^Drone (\d+) landed and disarmed')
+SIGHTING = re.compile(r'^(?:Drone|Defender) (\d+) sees the target')
+INTERCEPT = re.compile(r'^(?:Drone|Defender) (\d+) .*→ intercept$')
+HIT = re.compile(r'^(?:Drone|Defender) (\d+) hit the target')
+RETURN = re.compile(r'^(?:Drone|Defender) (\d+) back to searching')
+ARMED = re.compile(r'^(?:Drone|Defender) (\d+) armed$')
+MAPPER_ARMED = re.compile(r'^Mapper armed$')
+MAP_CHOICE = re.compile(r'^(Continuing the last map|Started a blank map|Loaded the saved map)')
+MAP_SENT = re.compile(r'^Map area revision \d+$')
+LANDED = re.compile(r'^(?:Drone|Defender) (\d+) landed and disarmed')
 
 
 @dataclass
@@ -261,6 +271,98 @@ def _defender_close(sims, rows, defenders, target, at: float) -> bool:
     return False
 
 
+def _sightings_by_hostile(events, ui, sims, rows, hostiles, defenders, rel, end) -> dict:
+    """{hostile index (1-based): (sim, defender id) of its first sighting}. A sighting belongs
+    to the hostile nearest the defender's detection estimate at that moment (the UI state),
+    or nearest the defender itself when the state has no estimate."""
+    first = {}
+    for sim, _, e in events:
+        m = SIGHTING.match(e['text'])
+        if not m or not rel <= sim < end or int(m.group(1)) not in defenders:
+            continue
+        drone = int(m.group(1))
+        view = next((d for d in ui.at(sim)['state'].get('drones', []) if d.get('id') == drone), {})
+        est = view.get('detection')
+        at = ((est['east'], est['north'], est['altitude']) if est else
+              (view.get('east'), view.get('north'), view.get('altitude')))
+        if at[0] is None:
+            continue
+        near = [(math.dist(at, p[0]), k) for k, name in enumerate(hostiles, 1)
+                if (p := pose_at(sims, rows, name, sim)) is not None]
+        if near:
+            first.setdefault(min(near)[1], (sim, drone))
+    return first
+
+
+def _per_hostile(m: dict, facts: dict, info, sims, rows, events, ui, grave, rel, end) -> None:
+    """Two hostiles at once: hit_k, first_sighting_k and their facts; `hit` only when every
+    hostile is down (the last one), `first_sighting` the earliest."""
+    defenders = _ids(info.defenders)
+    seen = _sightings_by_hostile(events, ui, sims, rows, info.hostiles, defenders, rel, end)
+    m.pop('hit', None)
+    hits = []
+    for k, name in enumerate(info.hostiles, 1):
+        track = [(s, tuple(r[name][:3])) for s, r in zip(sims, rows) if name in r]
+        out = _taken_out(track, rel, end, grave)
+        if out is not None:
+            out = _hit_at(sims, rows, info.defenders, name, out)
+        attacker = None
+        if out is not None:
+            m[f'hit_{k}'] = round(out, 3)
+            hits.append(out)
+            h = pose_at(sims, rows, name, out)[0]
+            near = [(math.dist(pose_at(sims, rows, d, out)[0], h), d) for d in info.defenders
+                    if pose_at(sims, rows, d, out) is not None]
+            attacker = int(min(near)[1].rsplit('_', 1)[1]) if near else None
+        sight = seen.get(k)
+        if sight is not None:
+            m[f'first_sighting_{k}'] = sight[0]
+        who = attacker or (sight[1] if sight else None)
+        rng = None
+        if sight is not None and who is not None:
+            a = pose_at(sims, rows, next(d for d in info.defenders if d.endswith(f'_{who}')), sight[0])
+            h = pose_at(sims, rows, name, sight[0])
+            rng = round(math.dist(a[0], h[0]), 1) if a and h else None
+        # Closest any defender came to this hostile, from the release until it was down
+        until = out if out is not None else end
+        gaps = [math.dist(r[d][:3], r[name][:3]) for s, r in zip(sims, rows)
+                if rel <= s <= until and name in r and not in_graveyard(r[name][:3], grave)
+                for d in info.defenders if d in r]
+        facts[f'closest_pass_m_{k}'] = round(min(gaps), 2) if gaps else None
+        facts[f'attacker_{k}'] = attacker
+        facts[f'sighting_range_m_{k}'] = rng
+        facts[f'sighting_to_hit_s_{k}'] = (round(out - sight[0], 2)
+                                           if out is not None and sight is not None else None)
+    if len(hits) == len(info.hostiles):
+        m['hit'] = round(max(hits), 3)
+    firsts = [m[f'first_sighting_{k}'] for k in range(1, len(info.hostiles) + 1)
+              if f'first_sighting_{k}' in m]
+    if firsts:
+        m['first_sighting'] = min(firsts)
+    facts['hits'] = f'{len(hits)}/{len(info.hostiles)}'
+    passes = [facts[f'closest_pass_m_{k}'] for k in range(1, len(info.hostiles) + 1)
+              if facts.get(f'closest_pass_m_{k}') is not None]
+    if passes:  # replaces the one-defender, first-hostile fact (FACTS) after it is computed
+        facts['closest_pass_m'] = min(passes)
+
+
+def _hit_at(sims, rows, defenders, target, out: float) -> float | None:
+    """When a hostile taken out at `out` was hit: `out` itself when a defender was that close
+    just before, else the closest contact within CONTACT_LOOKBACK_S before it (the hostile was
+    taken out late, e.g. after a collision while the birds were removed), else None (a miss:
+    Gazebo takes the hostile out after every run)."""
+    if _defender_close(sims, rows, defenders, target, out):
+        return out
+    contact = None  # (distance, sim) of the closest contact
+    for sim, row in zip(sims, rows):
+        if out - CONTACT_LOOKBACK_S <= sim <= out and target in row:
+            h = row[target][:3]
+            near = [math.dist(row[d][:3], h) for d in defenders if d in row]
+            if near and min(near) <= HIT_M and (contact is None or min(near) < contact[0]):
+                contact = (min(near), sim)
+    return None if contact is None else contact[1]
+
+
 def _ids(names: list[str]) -> set[int]:
     return {int(n.rsplit('_', 1)[1]) for n in names if n.rsplit('_', 1)[-1].isdigit()}
 
@@ -288,6 +390,9 @@ def find_takes(folder: Path) -> list[Take]:
     defenders = _ids(info.defenders)
     armed = [s for s, _, e in events
              if (m := ARMED.match(e['text'])) and int(m.group(1)) in defenders]
+    mapper = [s for s, _, e in events if MAPPER_ARMED.match(e['text'])]
+    sent = [s for s, _, e in events if MAP_SENT.match(e['text'])]
+    chosen = [s for s, _, e in events if MAP_CHOICE.match(e['text'])]
     landed = [s for s, _, e in events
               if (m := LANDED.match(e['text'])) and int(m.group(1)) in defenders]
 
@@ -301,21 +406,32 @@ def find_takes(folder: Path) -> list[Take]:
         took = [s for s in armed if start <= s < end] or armed[:1]
         if took:
             m['takeoff'] = took[0]
+        mapping = [s for s in mapper if s < end]
+        if mapping and n == 0:  # the first Send (only the UI film may be running by then)
+            m['mapping'] = round(mapping[0], 3)
+        sends = [s for s in sent if s < end]
+        if sends and n == 0:
+            m['send'] = round(sends[0], 3)
+            before = [s for s in chosen if s <= sends[0]]
+            if before:  # the map chosen for it: the operator draws the area after this
+                m['map_choice'] = round(before[-1], 3)
         down = [s for s in landed if start <= s < end] or landed[-1:]
         if down:
             m['landed'] = down[-1]
-        seen = _first(events, SIGHTING, start, end, among=defenders)
+        # From the release: before it the hostile stands at its start point, where a defender
+        # may already see it (and be sent at it), but that is not the engagement.
+        seen = _first(events, SIGHTING, rel, end, among=defenders)
         if seen:
             m['first_sighting'] = seen[0]
-        icpt = _first(events, INTERCEPT, start, end, among=defenders)
+        icpt = _first(events, INTERCEPT, rel, end, among=defenders)
         if icpt:
             m['intercept'] = icpt[0]
         attacker = (icpt or seen or (None, None))[1]
         out = _taken_out(track, rel, end, grave)
         # Gazebo takes the hostile out after every run (surveillance.py fly's finally), hit or
-        # not: it was a hit only if a defender was that close just before.
-        if out is not None and not _defender_close(sims, rows, info.defenders, target, out):
-            out = None
+        # not: it was a hit only if a defender was that close just before (or made contact).
+        if out is not None:
+            out = _hit_at(sims, rows, info.defenders, target, out)
         if out is not None:
             m['hit'] = round(out, 3)
             if attacker is None:
@@ -324,10 +440,13 @@ def find_takes(folder: Path) -> list[Take]:
             back = _first(events, RETURN, out, end, attacker) if attacker else None
             if back:
                 m['return'] = back[0]
+        extra = {}
+        if len(info.hostiles) > 1:
+            _per_hostile(m, extra, info, sims, rows, events, ui, grave, rel, end)
         take = Take(len(takes) + 1, m, attacker, target, folder=folder,
                     name=str(len(takes) + 1), pair=info.options.get('pair') or None)
         data = TakeData(take, sims, rows, info.defenders, info.setup, folder, ui)
-        take.facts = {name: f(data) for name, f in FACTS.items()}
+        take.facts = {**{name: f(data) for name, f in FACTS.items()}, **extra}
         takes.append(take)
     return takes
 

@@ -11,7 +11,7 @@ agreed with the attack node (vault: detection/Baseline attack work plan):
                                     to the drone (its camera), world NED, metres: direction
                                     from the pixel and PX4's camera orientation, times the
                                     distance from the box size (baseline: a 0.5 m drone, longer side;
-                                    others: 0.8 m / sqrt(w*h), see camera.box_scale)
+                                    others: 0.48 m / sqrt(w*h), see camera.box_scale)
 
 stamped with the image's time, frame_id = the drone's Gazebo name. Nothing is published
 while there is no confirmed target. The angles are corrected for the camera's roll, which
@@ -47,10 +47,14 @@ calls a drone is drawn and tracked like a drone; nothing here can tell it apart.
 
 Friendly drones: the hivemind (nodes/hivemind_node.py) broadcasts where all our drones
 are on /hive/friendlies. A track whose box points at one of them, with a box-size distance
-that roughly fits, is marked friendly for the rest of its life (hive/friendlies.py): it
-is drawn blue ("friend 0 T5"), the lock never picks it, and a lock on a track that turns
-out to be friendly is released at once. Without the hivemind nothing is marked;
---no-friendlies turns it off.
+that roughly fits, for a few images in a row, is marked friendly until it stops fitting
+for a few images in a row (swarm/friendlies.py, FriendlyMarks): it is drawn blue
+("friend 0 T5"), the lock never picks it, and a lock on a track that turns out to be
+friendly is released at once. A track that fits a friendly but is not marked yet is no
+target either. The check measures a box's distance with our drones' size
+(camera.FRIENDLY_BOX_SIZE_M), not the hostile's. The camera's own position is the hivemind's, moved on to
+the image's time with PX4's odometry (own_position), so the drone's own speed does not
+shift it. Without the hivemind nothing is marked; --no-friendlies turns it off.
 """
 import argparse
 import math
@@ -74,11 +78,14 @@ from swarm_backend.detect.bytetrack import ByteTracker, Settings, State
 from swarm_backend.detect.detectors import Detection, Detector, draw
 from swarm_backend.detect.kalman import Noise, rotation_homography
 from swarm_backend.detect.tracking import Confirmer, Track, angle_between
-from swarm_backend.hive.friendlies import TOPIC as FRIENDLIES_TOPIC
-from swarm_backend.hive.friendlies import FriendlyBook, friendly_for
-from swarm_backend.hive.friendlies import decode as decode_friendlies
-from swarm_backend.sensor_view import (
-    bridge_config, find_drone, find_sensors, gz_topics, start_bridge)
+from swarm_backend.swarm.friendlies import TOPIC as FRIENDLIES_TOPIC
+from swarm_backend.swarm.friendlies import FriendlyBook, FriendlyMarks, friendly_for
+from swarm_backend.swarm.friendlies import decode as decode_friendlies
+from swarm_backend.swarm.base_station import Mode
+from swarm_backend.swarm.messages import (
+    ASSIGNMENT_TOPIC, TrackObservation, TracksMsg, decode_order, encode_tracks)
+from swarm_backend.sim.sensor_view import (
+    bridge_config, find_drone, find_sensors, gz_topics, start_bridge, stop_bridge)
 
 CANDIDATE = (255, 220, 0)
 CONFIRMED = (255, 0, 0)
@@ -137,8 +144,28 @@ LOCK_GATE_DEG = 4.0  # a new track this close to where the locked one should be 
 LOCK_GATE_GROWTH_DEG_S = 5.0  # ... widened by this per second it has not been seen
 LOCK_GATE_MAX_DEG = 10.0  # the two hostiles of scenario 2 stay about 40 deg apart
 LOCK_TIMEOUT_S = 1.0  # unseen this long, the lock is released (ByteTrack keeps the track 3 s)
+ASSIGN_GATE_DEG = 15.0  # max angle between track and base-station predicted target direction
 
 Direction = tuple[float, float, float]  # unit vector, world NED
+
+DEFAULT_TRACKS_RATE_HZ = 5.0  # rate to report all confirmed non-friendly tracks
+RANGE_STD_FRAC = 0.30  # 1-sigma uncertainty of the box-size distance
+MIN_RANGE_STD_M = 8.0
+
+
+def track_observations(tracks, camera: CameraModel, axes: Axes, detector_name: str,
+                       range_std_frac: float = RANGE_STD_FRAC) -> tuple[TrackObservation, ...]:
+    """Every confirmed track seen in this image as (id, world direction, range, uncertainty)."""
+    out = []
+    for t in tracks:
+        if not t.confirmed or t.detection is None:
+            continue
+        d = t.detection
+        direction = camera.direction(d.u, d.v, *axes)
+        range_m = camera.range_from_detection(detector_name, d.width, d.height)
+        range_std_m = max(MIN_RANGE_STD_M, range_std_frac * range_m)
+        out.append(TrackObservation(int(t.id), direction, range_m, range_std_m, confirmed=True))
+    return tuple(out)
 
 
 class TargetLock:
@@ -160,11 +187,13 @@ class TargetLock:
 
     def __init__(self, gate_deg: float = LOCK_GATE_DEG,
                  growth_deg_s: float = LOCK_GATE_GROWTH_DEG_S,
-                 max_deg: float = LOCK_GATE_MAX_DEG, timeout: float = LOCK_TIMEOUT_S):
+                 max_deg: float = LOCK_GATE_MAX_DEG, timeout: float = LOCK_TIMEOUT_S,
+                 assign_gate_deg: float = ASSIGN_GATE_DEG):
         self.gate_deg = gate_deg
         self.growth_deg_s = growth_deg_s
         self.max_deg = max_deg
         self.timeout = timeout
+        self.assign_gate_deg = assign_gate_deg
         self.reset()
 
     def reset(self) -> None:
@@ -172,12 +201,58 @@ class TargetLock:
         self.seen_at: float | None = None  # image time the locked drone was last published
         self.where: Direction | None = None  # its direction then
         self.event: str | None = None  # what changed in the last update, for the log
+        self.assigned: bool = False
+        self.assigned_target_id: str | None = None
+        self.assigned_pos: tuple[float, float, float] | None = None
+        self.assigned_vel: tuple[float, float, float] | None = None
+        self.assigned_track_id: int | None = None
+        self.assigned_stamp: float | None = None
+
+    def set_assignment(self, target_id: str | None = None,
+                       position: tuple[float, float, float] | None = None,
+                       velocity: tuple[float, float, float] | None = None,
+                       track_id: int | None = None,
+                       stamp: float | None = None) -> None:
+        """Assign this lock to a specific target from a base-station ENGAGE order."""
+        if position is None and track_id is None:
+            # Legacy ENGAGE without coordinates/track id: fall back to unlocked best_target.
+            self.assigned = False
+            self.assigned_target_id = target_id
+            return
+        if target_id != self.assigned_target_id:
+            self.locked_id = None
+            self.seen_at = None
+            self.where = None
+        self.assigned = True
+        self.assigned_target_id = target_id
+        self.assigned_pos = None if position is None else tuple(position)
+        self.assigned_vel = None if velocity is None else tuple(velocity)
+        self.assigned_track_id = track_id
+        self.assigned_stamp = stamp
+
+    def clear_assignment(self) -> None:
+        """Clear the current engagement assignment and release any lock."""
+        self.reset()
+
+    def _assigned_direction(self, stamp: float,
+                            own_position: tuple[float, float, float] | None) -> Direction | None:
+        if self.assigned_pos is None or own_position is None:
+            return None
+        dt = 0.0 if self.assigned_stamp is None else max(0.0, stamp - self.assigned_stamp)
+        vel = self.assigned_vel or (0.0, 0.0, 0.0)
+        delta = tuple(
+            self.assigned_pos[i] + vel[i] * dt - own_position[i]
+            for i in range(3)
+        )
+        norm = math.hypot(*delta)
+        return None if norm < 1e-3 else tuple(c / norm for c in delta)
 
     def gate(self, unseen_s: float) -> float:
         return min(self.max_deg, self.gate_deg + self.growth_deg_s * max(0.0, unseen_s))
 
     def update(self, tracks: list, stamp: float,
-               direction: Callable[[object, bool], Direction | None]):
+               direction: Callable[[object, bool], Direction | None],
+               own_position: tuple[float, float, float] | None = None):
         """The track to publish for this image (None: nothing)."""
         self.event = None
         seen = [t for t in tracks if t.confirmed and t.detection is not None]
@@ -205,14 +280,40 @@ class TargetLock:
                 return None  # a short gap: the attack coasts or predicts through it
             self.event = f'T{self.locked_id} released (not seen for {unseen:.1f} s)'
             self.locked_id = None
-        best = best_target(seen)
-        if best is None:
+
+        if self.assigned:
+            picked = self._pick_assigned(seen, stamp, direction, own_position)
+        else:
+            picked = best_target(seen)
+        if picked is None:
             return None
         released = self.event
-        self.locked_id = best.id
-        published = self._publish(best, stamp, direction)
-        self.event = (f'{released}; ' if released else '') + f'T{best.id} locked'
+        self.locked_id = picked.id
+        published = self._publish(picked, stamp, direction)
+        self.event = (f'{released}; ' if released else '') + f'T{picked.id} locked'
         return published
+
+    def _pick_assigned(self, seen: list, stamp: float, direction, own_position):
+        expected = self._assigned_direction(stamp, own_position)
+        if self.assigned_track_id is not None:
+            by_id = next((t for t in seen if t.id == self.assigned_track_id), None)
+            if by_id is not None:
+                if expected is None:
+                    return by_id
+                d = direction(by_id, False)
+                if d is None or angle_between(d, expected) <= math.radians(2.0 * self.assign_gate_deg):
+                    return by_id
+        if expected is None:
+            return None
+        gate = math.radians(self.assign_gate_deg)
+        close = []
+        for t in seen:
+            d = direction(t, False)
+            if d is not None:
+                ang = angle_between(d, expected)
+                if ang <= gate:
+                    close.append((ang, t))
+        return min(close, key=lambda c: c[0])[1] if close else None
 
     def _publish(self, track, stamp: float, direction) -> object:
         self.seen_at = stamp
@@ -392,10 +493,13 @@ class LiveDetector:
                  direction_confirmer: Confirmer | None = None,
                  tracker: ByteTracker | None = None,
                  detector_name: str = 'baseline', lock: TargetLock | None = None,
-                 body_mask: bool = False, friendlies: bool = True):
+                 body_mask: bool = False, friendlies: bool = True,
+                 truth_log: Path | None = None,
+                 tracks_rate_hz: float = DEFAULT_TRACKS_RATE_HZ):
         from geometry_msgs.msg import PointStamped, Vector3Stamped
         from rclpy.qos import qos_profile_sensor_data
         from sensor_msgs.msg import Image
+        from std_msgs.msg import String
 
         topics = gz_topics()
         drone = find_drone(topics, drone_id)
@@ -409,6 +513,9 @@ class LiveDetector:
         self.debug_topic = offset_topic(drone_id, 'debug')
         self.offset_topic = offset_topic(drone_id, 'target_offset')
         self.position_topic = offset_topic(drone_id, 'target_position')
+        self.tracks_topic = offset_topic(drone_id, 'tracks')
+        self.tracks_rate_hz = tracks_rate_hz
+        self._last_tracks = -math.inf
         self.detector = detector
         self.detector_name = detector_name  # picks the range rule (camera.box_scale)
         self.px4 = None
@@ -424,11 +531,20 @@ class LiveDetector:
         self.lock = lock  # stay on one drone (TargetLock), or None: best score every image
         self.drone_id = drone_id
         self.friend_book = FriendlyBook()  # the hivemind's latest positions
-        self.friendly: dict[int, int] = {}  # track id -> friendly drone id, for its life
+        self.friend_marks = FriendlyMarks()
+        self.friendly: dict[int, int] = {}  # track id -> friendly drone id (friend_marks)
+        # Tracks that fit a friendly in this image but are not marked yet (FriendlyMarks
+        # wants CONFIRM_FRAMES in a row): never a target meanwhile, or a patrol that may
+        # start turns on its neighbour in the images before the mark.
+        self.suspect: dict[int, int] = {}
         if friendlies:
-            from std_msgs.msg import String
             node.create_subscription(String, FRIENDLIES_TOPIC, self._on_friendlies, 10)
+        node.create_subscription(String, ASSIGNMENT_TOPIC, self._on_assignment, 10)
         self._last_axes: Axes | None = None  # the camera's orientation in the last image
+        self.truth_log = None  # estimates against Gazebo's truth, per image (truth_log.py)
+        if truth_log is not None:
+            from swarm_backend.detect.truth_log import TruthLogger
+            self.truth_log = TruthLogger(truth_log, drone.world, drone_id, self.camera.frame)
         self.horizon = horizon
         self.on_result = on_result
         self.save = save
@@ -449,7 +565,10 @@ class LiveDetector:
         self._offset_pub = node.create_publisher(Vector3Stamped, self.offset_topic, 10)
         self._PointStamped = PointStamped
         self._position_pub = node.create_publisher(PointStamped, self.position_topic, 10)
+        self._String = String
+        self._tracks_pub = node.create_publisher(String, self.tracks_topic, 10)
         self._latest = None
+        self._pending_order = None
         self._lock = threading.Lock()
         self._mask_key = None
         self._mask = None
@@ -459,9 +578,11 @@ class LiveDetector:
         node.create_timer(1.0 / rate_hz, self._process)
 
     def close(self) -> None:
+        if self.truth_log is not None:
+            self.truth_log.close()
         if self._bridge is not None:
-            self._bridge.terminate()
-            self._bridge.wait()
+            stop_bridge(self._bridge)
+            self._bridge = None
 
     def _on_friendlies(self, msg) -> None:
         try:
@@ -469,26 +590,70 @@ class LiveDetector:
         except (ValueError, KeyError, TypeError):
             pass  # a malformed message: keep the last good one
 
+    def _on_assignment(self, msg) -> None:
+        try:
+            order = decode_order(msg.data)
+        except (ValueError, KeyError, TypeError):
+            return
+        if order.drone_id != self.drone_id:
+            return
+        with self._lock:
+            self._pending_order = order
+
+    def own_position(self, stamp: float):
+        """Where this drone was when the image was taken (world NED): its position in the
+        hivemind's broadcast, moved on by what PX4's odometry says it flew since then;
+        predicted with its velocity without PX4. None when the broadcast has no fresh one."""
+        entry = self.friend_book.get(self.drone_id)
+        if entry is None or self.drone_id not in self.friend_book.ages(stamp):
+            return None
+        since, me = entry
+        px4 = getattr(self, 'px4', None)
+        moved = None if px4 is None else px4.moved(since, stamp)
+        if moved is None:
+            moved = tuple(v * (stamp - since) for v in me.velocity)
+        return tuple(p + m for p, m in zip(me.position, moved))
+
     def _mark_friendlies(self, tracks, camera: CameraModel, axes, stamp: float) -> None:
         """Mark the tracks that are one of our own drones (see the module docstring)."""
         live = {t.id for t in tracks}
-        self.friendly = {i: f for i, f in self.friendly.items() if i in live}
+        self.friendly = self.friend_marks.prune(live)
+        self.suspect = {}
         if axes is None:
             return
         positions = self.friend_book.at(stamp)
-        me = positions.pop(self.drone_id, None)
+        positions.pop(self.drone_id, None)
+        me = self.own_position(stamp)
         if me is None or not positions:
             return  # where we are, or anyone else is, is not known
-        age = self.friend_book.age(stamp)
+        ages = self.friend_book.ages(stamp)
+        fits = {}
         for t in tracks:
-            if t.id in self.friendly or t.detection is None:
-                continue
+            if t.detection is None:
+                continue  # unseen in this image: it stays what it was
             d = t.detection
             direction = camera.direction(d.u, d.v, *axes)
-            box_range = camera.range_from_detection(self.detector_name, d.width, d.height)
-            friend = friendly_for(direction, box_range, me, positions, age)
-            if friend is not None:
-                self.friendly[t.id] = friend
+            # Measured as one of ours: they are bigger than the hostile (camera.py)
+            box_range = camera.friendly_range(self.detector_name, d.width, d.height)
+            fits[t.id] = friendly_for(direction, box_range, me, positions, ages)
+        self.friendly = self.friend_marks.update(fits, live)
+        self.suspect = {i: f for i, f in fits.items()
+                        if f is not None and i not in self.friendly}
+
+    def _log_truth(self, tracks, camera: CameraModel, axes, stamp: float) -> None:
+        """One line of --truth-log; a failure is reported once and never stops detecting."""
+        try:
+            friends = self.friend_book.at(stamp)
+            friends.pop(self.drone_id, None)
+            entry = self.friend_book.get(self.drone_id)
+            self.truth_log.write(stamp, tracks, camera, axes, self.detector_name,
+                                 self.own_position(stamp),
+                                 None if entry is None else entry[1].velocity,
+                                 friends, self.friend_book.ages(stamp), dict(self.friendly))
+        except Exception as e:  # noqa: BLE001 (a log must not stop the detector)
+            if not getattr(self, '_truth_failed', False):
+                print(f'--truth-log: {type(e).__name__}: {e}', flush=True)
+                self._truth_failed = True
 
     def _on_image(self, msg) -> None:
         with self._lock:
@@ -514,8 +679,13 @@ class LiveDetector:
     def _process(self) -> None:
         with self._lock:
             msg, self._latest = self._latest, None
+            order, self._pending_order = self._pending_order, None
         if msg is None:
+            if order is not None:
+                self._apply_order(order)
             return
+        if order is not None:
+            self._apply_order(order)
         img = image_to_array(msg)
         start = time.perf_counter()
         horizon = self.horizon()
@@ -538,13 +708,18 @@ class LiveDetector:
                 self._matching = matching
                 if self.lock is not None:
                     self.lock.reset()  # the other confirmer numbers its tracks itself
+                self.friend_marks.clear()
                 self.friendly = {}
             if axes is None:
                 tracks = self.confirmer.update([(b.u, b.v) for b in boxes], boxes)
             else:
                 tracks = self.world_confirmer.update(directions(boxes, camera, axes), boxes)
         self._mark_friendlies(tracks, camera, axes, stamp)
-        all_tracks, tracks = tracks, [t for t in tracks if t.id not in self.friendly]
+        if self.truth_log is not None:
+            self._log_truth(tracks, camera, axes, stamp)
+        all_tracks, tracks = tracks, [t for t in tracks
+                                      if t.id not in self.friendly and t.id not in self.suspect]
+        self._publish_tracks(tracks, camera, axes, stamp)
         released = None
         if self.lock is not None and self.lock.locked_id in self.friendly:
             released = (f'T{self.lock.locked_id} released: it is friendly drone '
@@ -561,7 +736,8 @@ class LiveDetector:
                 else:
                     u, v = track.detection.u, track.detection.v
                 return camera.direction(u, v, *axes)
-            target = self.lock.update(tracks, stamp, direction)
+            target = self.lock.update(tracks, stamp, direction,
+                                      own_position=self.own_position(stamp))
         else:
             target = best_target(tracks)
         offset = position = None
@@ -589,21 +765,55 @@ class LiveDetector:
                         None if self.lock is None else self.lock.locked_id, event, birds,
                         airframe=own, friendly=dict(self.friendly))
 
-        out = annotate(img, result)
-        debug = self._Image()
-        debug.header = msg.header
-        debug.height, debug.width = out.shape[:2]
-        debug.encoding, debug.step = 'rgb8', out.shape[1] * 3
-        debug.data = out.tobytes()
-        self._debug_pub.publish(debug)
+        self._debug_and_save(msg, img, result, stamp)
+        if self.on_result is not None:
+            self.on_result(result)
 
-        if self.save and stamp - self._last_save >= self.save_every:
+    def _apply_order(self, order) -> None:
+        if self.lock is None:
+            self.lock = TargetLock()
+        if order.mode is Mode.ENGAGE:
+            self.lock.set_assignment(order.target_id, order.target_position,
+                                     order.target_velocity, order.track_id, order.stamp)
+        else:
+            self.lock.clear_assignment()
+
+    def _publish_tracks(self, tracks, camera: CameraModel, axes: Axes | None,
+                        stamp: float) -> None:
+        if axes is None or self.tracks_rate_hz <= 0:
+            return
+        if stamp < self._last_tracks:
+            self._last_tracks = -math.inf
+        if stamp - self._last_tracks < 1.0 / self.tracks_rate_hz - 1e-6:
+            return
+        obs = track_observations(tracks, camera, axes, self.detector_name)
+        if not obs:
+            return
+        self._last_tracks = stamp
+        msg = TracksMsg(self.drone_id, stamp, obs, origin=self.own_position(stamp))
+        self._tracks_pub.publish(self._String(data=encode_tracks(msg)))
+
+    def _debug_and_save(self, msg, img: np.ndarray, result: 'Result', stamp: float) -> None:
+        """Publish the image with the boxes drawn on (detection/debug), and write it with
+        --save. The drawing (about 2.8 MB at 1280x720, 20 times a second) is only done
+        when something uses it: a viewer subscribed to the debug topic (sensor_view, rqt,
+        RViz: it gets the next image the moment it subscribes) or a --save that is due."""
+        watched = self._debug_pub.get_subscription_count() > 0
+        saving = bool(self.save) and stamp - self._last_save >= self.save_every
+        out = annotate(img, result) if watched or saving else None
+        if watched:
+            debug = self._Image()
+            debug.header = msg.header
+            debug.height, debug.width = out.shape[:2]
+            debug.encoding, debug.step = 'rgb8', out.shape[1] * 3
+            debug.data = out.tobytes()
+            self._debug_pub.publish(debug)
+
+        if saving:
             name = f'{stamp:010.2f}'
             cv2.imwrite(str(self.save / f'{name}.png'), np.ascontiguousarray(img[..., ::-1]))
             cv2.imwrite(str(self.save / f'{name}_boxes.png'), out[..., ::-1])
             self._last_save = stamp
-        if self.on_result is not None:
-            self.on_result(result)
 
     def _byte_track(self, boxes: list[Detection], camera: CameraModel, axes: Axes | None,
                     stamp: float | None = None):
@@ -669,6 +879,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--record', type=Path, default=None,
                         help='append one JSON line per processed image to this file (boxes, '
                              'confirmed tracks; used by the baseline evaluation)')
+    parser.add_argument('--truth-log', type=Path, default=None,
+                        help='append one JSON line per image to this file: the box distance, '
+                             'direction, own position and the friendly check against '
+                             "Gazebo's truth (truth_log.py; summary: python3 -m "
+                             'swarm_backend.detect.truth_log FILE)')
     parser.add_argument('--lock', action='store_true',
                         help='stay on one drone (TargetLock): publish only the locked one, also '
                              'when another scores higher; a new track where it should be takes '
@@ -685,6 +900,9 @@ def main(argv: list[str] | None = None) -> int:
                              'track may be and take the lock over (default %(default)s, '
                              f'+{LOCK_GATE_GROWTH_DEG_S:g} per second unseen, at most '
                              f'{LOCK_GATE_MAX_DEG:g})')
+    parser.add_argument('--tracks-rate', type=float, default=DEFAULT_TRACKS_RATE_HZ,
+                        help='confirmed tracks reported per second on detection/tracks '
+                             '(default %(default)s)')
     detectors.add_options(parser)
     add_tracker_options(parser)
     args = parser.parse_args(argv)
@@ -748,14 +966,17 @@ def main(argv: list[str] | None = None) -> int:
                             lock=TargetLock(args.lock_gate_deg, timeout=args.lock_timeout)
                             if args.lock else None,
                             body_mask=args.body_mask,
-                            friendlies=not args.no_friendlies)
+                            friendlies=not args.no_friendlies,
+                            truth_log=args.truth_log,
+                            tracks_rate_hz=args.tracks_rate)
     except RuntimeError as e:
         print(e)
         return 1
     print(f'Drone {args.id} ({live.drone.name}), {args.detector} detector: '
           f'{live.camera.gz_topic}\n  -> {live.camera.ros_topic}\n'
           f'  target_offset on {live.offset_topic}\n'
-          f'  target_position on {live.position_topic}\n  debug image on {live.debug_topic}\n'
+          f'  target_position on {live.position_topic}\n  tracks on {live.tracks_topic}\n'
+          f'  debug image on {live.debug_topic}\n'
           f'  camera orientation from PX4: {"off" if args.no_px4 else "on"}\n'
           f'  tracker: {describe_tracker(tracker)}\n'
           '  lock on one drone: ' + (
@@ -767,6 +988,8 @@ def main(argv: list[str] | None = None) -> int:
               'closing that stops the images here too')
     if args.save:
         print(f'  saving images to {args.save}')
+    if args.truth_log:
+        print(f'  truth log: {args.truth_log}')
     print('Running. Ctrl-C to stop.')
     try:
         rclpy.spin(node)

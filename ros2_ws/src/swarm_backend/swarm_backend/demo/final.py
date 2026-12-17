@@ -20,12 +20,15 @@ import sys
 from pathlib import Path
 
 from swarm_backend.demo.map_video import write_ghost, write_map
-from swarm_backend.demo.story import Resolved, Scene, StoryError, load_story, resolve
+from swarm_backend.demo.story import (Resolved, Scene, StoryError, load_story, recorded_file,
+                                      resolve)
 from swarm_backend.demo.takes import Take, save_takes, shoot_takes
 from swarm_backend.scenarios.common import PKG, REPO
 
 FPS = 25
 FULL, PREVIEW = (1920, 1080), (960, 540)
+DEFAULT_FULL = FULL  # a story's size: replaces FULL for its build
+DEFAULT_FPS = FPS  # and its fps, FPS
 FONT = '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'
 FONT_BOLD = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
 FADE = 0.4            # seconds of fade in and out per scene
@@ -55,16 +58,18 @@ def slug(s: str) -> str:
     return re.sub(r'[^a-z0-9]+', '-', s.lower()).strip('-')[:40] or 'scene'
 
 
-def role_label(role: str, attacker: int | None) -> str:
+def role_label(role: str, attacker: int | None, setup: str | None = None) -> str:
+    """The panel's title. `setup`: the take's (baseline: the blob detector, not YOLO)."""
+    detector = 'baseline detector' if setup == 'baseline' else 'YOLO'
     if role.startswith('plot:'):
         from swarm_backend.demo.plots import PLOTS
         return PLOTS[role[5:]][1]
     labels = {'map': 'Tactical map', 'ui': 'Operator UI', 'chase': 'Chase camera',
-              'wide': 'Wide shot', 'yolo': f'Drone {attacker} camera - YOLO + tracker'}
+              'wide': 'Wide shot', 'yolo': f'Drone {attacker} camera - {detector} + tracker'}
     if role in labels:
         return labels[role]
     kind, _, arg = role.partition(':')
-    return f'Drone {arg} camera' if kind == 'yolo' else arg.replace('_', ' ')
+    return f'Drone {arg} camera - {detector} + tracker' if kind == 'yolo' else arg.replace('_', ' ')
 
 
 # ---- cutting the sources ----------------------------------------------------------------------
@@ -81,7 +86,7 @@ def needed_cuts(resolved: list[Resolved]) -> dict[tuple, tuple[float, float]]:
 
 
 def source_file(folder: Path, key: str) -> Path:
-    return folder / ('poses.jsonl' if key == 'map' or key.startswith('plot_') else f'{key}.mkv')
+    return recorded_file(folder, key)
 
 
 def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) -> Path:
@@ -89,7 +94,7 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
     newer than what it was cut from."""
     cache = folder / 'cache' / ('preview' if preview else 'full')
     cache.mkdir(parents=True, exist_ok=True)
-    out = cache / f'{key}_{start:.2f}_{end:.2f}.mp4'
+    out = cache / f'{key}_{start:.2f}_{end:.2f}{"" if FPS == DEFAULT_FPS else f"_{FPS}fps"}.mp4'
     src = source_file(folder, key)
     if out.exists() and out.stat().st_mtime > src.stat().st_mtime:
         return out
@@ -114,7 +119,7 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
                '--angle', key[len('cam_'):], '--start', f'{start:.3f}', '--duration', dur]
     elif key == 'screen':
         cmd = [sys.executable, str(SCREEN_PY), 'cut', str(folder), '--start', f'{start:.3f}',
-               '--duration', dur]
+               '--duration', dur, '--fps', str(FPS)]
     else:
         raise CutError(f'unknown source {key}')
     res = subprocess.run(cmd + ['--out', str(out)], cwd=PKG, capture_output=True, text=True)
@@ -127,11 +132,14 @@ def cut_source(folder: Path, key: str, start: float, end: float, preview: bool) 
 
 # ---- encoding ---------------------------------------------------------------------------------
 
-def _panel(label: str, w: int, h: int) -> str:
-    return (f'scale={w}:{h}:force_original_aspect_ratio=decrease,'
-            f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,'
-            f"drawtext=fontfile={FONT}:text='{text(label)}':x=w-tw-14:y=12:fontsize={max(14, h // 26)}:"
-            f'fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8')
+def _panel(label: str | None, w: int, h: int) -> str:
+    """Scale and pad a source to w x h, with its label in the corner (none for None)."""
+    fit = (f'scale={w}:{h}:force_original_aspect_ratio=decrease,'
+           f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1')
+    if label is None:
+        return fit
+    return (f"{fit},drawtext=fontfile={FONT}:text='{text(label)}':x=w-tw-14:y=12:"
+            f'fontsize={max(14, h // 26)}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=8')
 
 
 def label_filters(r: Resolved, H: int, x0: str = '24', y0: int = 0, offset: float = 0.0) -> str:
@@ -163,20 +171,27 @@ def scene_clip(r: Resolved, cuts: dict, out: Path, preview: bool, label: str | N
         inputs += ['-ss', f'{r.start - cut_start:.3f}', '-t', f'{r.end - r.start + 0.5:.3f}',
                    '-i', str(path)]
         attacker = r.take.attacker if r.take else None
+        setup = r.take.facts.get('setup') if r.take else None
+        name = None if s.plain else label or role_label(role, attacker, setup)
         parts.append(f'[{k}:v]fps={FPS},setpts=(PTS-STARTPTS)/{s.speed},'
-                     f'{_panel(label or role_label(role, attacker), *size)}[p{k}]')
+                     f'{_panel(name, *size)}[p{k}]')
     pins = ''.join(f'[p{k}]' for k in range(len(s.show)))
     body = {'full': f'{pins}null',
             'side': f'{pins}hstack=inputs=2,pad={W}:{H}:0:(oh-ih)/2:color=black',
             'grid': f'{pins}xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0'}[s.layout]
     fs = H // 27
+    if s.plain:  # only the pictures: the scenes run on into each other
+        overlay = ''
+    else:
+        overlay = (
+            f"{label_filters(r, H) if extra is None else extra},"
+            f"drawtext=fontfile={FONT_BOLD}:text='{text(s.caption or '')}':x=(w-tw)/2:y=h-th-{H // 30}:"
+            f'fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw={H // 70},'
+            f"drawtext=fontfile={FONT}:text='{text(f'sim {r.start:.0f}-{r.end:.0f} s')}':"
+            f'x=w-tw-{H // 45}:y=h-th-{H // 25}:fontsize={H // 45}:fontcolor=white@0.8,'
+            f'fade=t=in:st=0:d={FADE},fade=t=out:st={max(0.0, length - FADE):.3f}:d={FADE}')
     parts.append(
-        f'{body},trim=duration={length:.3f},setpts=PTS-STARTPTS{label_filters(r, H) if extra is None else extra},'
-        f"drawtext=fontfile={FONT_BOLD}:text='{text(s.caption or '')}':x=(w-tw)/2:y=h-th-{H // 30}:"
-        f'fontsize={fs}:fontcolor=white:box=1:boxcolor=black@0.65:boxborderw={H // 70},'
-        f"drawtext=fontfile={FONT}:text='{text(f'sim {r.start:.0f}-{r.end:.0f} s')}':"
-        f'x=w-tw-{H // 45}:y=h-th-{H // 25}:fontsize={H // 45}:fontcolor=white@0.8,'
-        f'fade=t=in:st=0:d={FADE},fade=t=out:st={max(0.0, length - FADE):.3f}:d={FADE},'
+        f'{body},trim=duration={length:.3f},setpts=PTS-STARTPTS{overlay},'
         f'format=yuv420p,setsar=1[out]')
     out.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['ffmpeg', '-v', 'error', '-y', *inputs, '-filter_complex', ';'.join(parts),
@@ -186,15 +201,22 @@ def scene_clip(r: Resolved, cuts: dict, out: Path, preview: bool, label: str | N
 
 
 def result_text(t: Take) -> str:
+    """A side's result for the compare layout; with several hostiles, how many were hit."""
     f = t.facts
+    c = f.get('closest_pass_m')
+    if f.get('hits'):
+        hit = f['hits'].split('/')[0] != '0'
+        s = f.get('sighting_to_hit_s')
+        if hit:
+            return f"{f['hits']} hit" + (f', last {s:.1f} s after sighting' if s is not None else '')
+        return f"{f['hits']} hit" + (f', closest {c:.1f} m' if c is not None else '')
     if f.get('hit'):
         s = f.get('sighting_to_hit_s')
         return f'hit {s:.1f} s after sighting' if s is not None else 'hit'
-    c = f.get('closest_pass_m')
     return f'no hit, closest {c:.1f} m' if c is not None else 'no hit'
 
 
-SIDE_NAMES = {'ours': 'Ours', 'baseline': 'Baseline'}
+SIDE_NAMES = {'ours': 'Improved version', 'baseline': 'Baseline'}
 
 
 def compare_clip(ours: Resolved, base: Resolved, cuts, out: Path, preview: bool) -> Path:
@@ -444,13 +466,16 @@ def subtitles(entries: list[tuple[float, float, str]]) -> str:
 
 
 def build(folder: Path, story_path: Path, preview: bool = False, skip_missing: bool = False,
-          take: str | None = None, burn_subtitles: bool = False, stills: bool = False) -> Path:
+          take: str | None = None, stills: bool = False) -> Path:
     folder, story_path = Path(folder), Path(story_path)
     try:
         story = load_story(story_path)
     except StoryError as e:
         print(f'Story: {e}')
         raise SystemExit(1) from None
+    global FULL, FPS
+    FULL = story.size or DEFAULT_FULL  # e.g. 2560x1440: the UI film's own size, not scaled down
+    FPS = story.fps or DEFAULT_FPS  # e.g. 60: the UI film has more real frames per sim second
     takes = shoot_takes(folder)
     for run in {t.folder for t in takes}:
         save_takes(run, [t for t in takes if t.folder == run])
@@ -575,10 +600,10 @@ def build(folder: Path, story_path: Path, preview: bool = False, skip_missing: b
                 W, H = PREVIEW if preview else FULL
                 image = bars_png(rates, 'Gazebo evaluation: hit rate',
                                  clip_dir / 'evidence_bars.png', (W // 3, H // 4))
-        clips.append(card_clip('Baseline vs. ours', lines, story.end_seconds,
+        clips.append(card_clip('Baseline vs. improved version', lines, story.end_seconds,
                                nxt('compare'), preview, image))
-        rows.append(('end', 'Baseline vs. ours', '-', '-', story.end_seconds,
-                     'Baseline vs. ours: ' + '; '.join(lines), []))
+        rows.append(('end', 'Baseline vs. improved version', '-', '-', story.end_seconds,
+                     'Baseline vs. improved version: ' + '; '.join(lines), []))
     if not clips:
         print('No scene left to build.')
         raise SystemExit(1)
@@ -601,13 +626,6 @@ def build(folder: Path, story_path: Path, preview: bool = False, skip_missing: b
                 print(f'Wrote {g} ({size / 1e6:.1f} MB)')
     srt = out.with_suffix('.srt')
     srt.write_text(subtitles(entries))
-    if burn_subtitles:
-        W, H = PREVIEW if preview else FULL
-        style = f"FontName=DejaVu Sans,FontSize={max(10, H // 40)},Outline=1,MarginV={H // 9}"
-        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', str(out), '-vf',
-                        f"subtitles={srt}:force_style='{style}'", *encode_args(preview),
-                        '-movflags', '+faststart', '-an',
-                        str(out.with_name(out.stem + '_subtitled.mp4'))], check=True)
     print(f'{"#":>5}  {"take":>4}  {"sim":>13}  {"s":>5}  caption')
     for idx, cap, tk, sim, length, *_ in rows:
         print(f'{idx:>5}  {tk:>4}  {sim:>13}  {length:5.1f}  {cap}')
@@ -623,11 +641,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--skip-missing', action='store_true', help='build the scenes that can be built')
     p.add_argument('--take', help='use this take for every scene (best or a number)')
     p.add_argument('--stills', action='store_true', help='also a PDF of stills and GIFs of hit scenes')
-    p.add_argument('--burn-subtitles', action='store_true',
-                   help='also write <film>_subtitled.mp4 with the captions drawn in')
     args = p.parse_args(argv)
-    build(args.run, args.story, args.preview, args.skip_missing, args.take, args.burn_subtitles,
-          args.stills)
+    build(args.run, args.story, args.preview, args.skip_missing, args.take, stills=args.stills)
     return 0
 
 

@@ -46,14 +46,15 @@ def gazebo_name(config: dict, drone_id: int) -> str:
 
 def roles(config: dict) -> tuple[list[str], list[str]]:
     """(defenders, hostiles) as Gazebo names. Surveillance: surveillance.drone_ids and
-    attack.target_id; scenario 2: scenario2.defender_id and scenario2.hostile_ids."""
+    attack.target_ids (or attack.target_id alone); scenario 2: scenario2.defender_id and scenario2.hostile_ids."""
     s2 = config.get('scenario2') or {}
     if s2.get('hostile_ids'):
         defender_ids = [s2.get('defender_id', (config.get('attack') or {}).get('attacker_id'))]
         hostile_ids = list(s2['hostile_ids'])
     else:
         defender_ids = list((config.get('surveillance') or {}).get('drone_ids', []))
-        hostile_ids = [(config.get('attack') or {}).get('target_id')]
+        attack = config.get('attack') or {}
+        hostile_ids = list(attack.get('target_ids') or [attack.get('target_id')])
     return ([gazebo_name(config, i) for i in defender_ids if i is not None],
             [gazebo_name(config, i) for i in hostile_ids if i is not None])
 
@@ -104,9 +105,13 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument('run', type=Path)
     w.add_argument('--config', type=Path, required=True)
     w.add_argument('--options', default='{}', help='JSON of record.sh options')
-    w.add_argument('command', nargs=argparse.REMAINDER, help='-- the scenario command')
+    # The scenario command comes after `--` and is split off by hand: an argparse.REMAINDER
+    # positional right after `run` swallows --config/--options as part of the command.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = argv[argv.index('--') + 1:] if '--' in argv else []
+    if '--' in argv:
+        argv = argv[:argv.index('--')]
     args = p.parse_args(argv)
-    command = args.command[1:] if args.command[:1] == ['--'] else args.command
     info = write_run_info(args.run, args.config, command, json.loads(args.options))
     print(f'Wrote {args.run / FILE}: defenders {", ".join(info["defenders"])}, '
           f'hostiles {", ".join(info["hostiles"])}, setup {info["setup"]}')

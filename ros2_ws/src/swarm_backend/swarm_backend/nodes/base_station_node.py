@@ -1,5 +1,5 @@
 """The base station (`mount-backend.sh basestation`): reads what the defenders report,
-decides with intercept/dispatcher.py (the rules are in intercept/base_station.py) and sends
+decides with swarm/dispatcher.py (the rules are in swarm/base_station.py) and sends
 the orders back (surveillance plan, sections 3 and 4).
 
 It does not fly and has no camera. Settings come from the `surveillance:` section of
@@ -8,7 +8,7 @@ swarm.yaml.
     python3 -m swarm_backend.nodes.base_station_node --config <swarm.yaml>
 
 Times are when a message arrives here, not the drones' own clocks (wall clock, or the
-`clock` the scenarios give: Gazebo's). See intercept/dispatcher.py for lost defenders and
+`clock` the scenarios give: Gazebo's). See swarm/dispatcher.py for lost defenders and
 the `kill`, `contact` and `target_lost` events.
 """
 import argparse
@@ -20,9 +20,9 @@ from rclpy.signals import SignalHandlerOptions
 from std_msgs.msg import String
 
 from swarm_backend.config import default_config_path, load_config
-from swarm_backend.intercept import surveillance_msgs as msgs
-from swarm_backend.intercept.base_station import Order
-from swarm_backend.intercept.dispatcher import Dispatcher
+from swarm_backend.swarm import messages as msgs
+from swarm_backend.swarm.base_station import Order
+from swarm_backend.swarm.dispatcher import Dispatcher
 
 TICK_HZ = 5.0
 RESEND_S = 1.0  # every current order is sent again this often, so a late drone gets it
@@ -37,10 +37,12 @@ class BaseStationNode:
         self._last_now = 0.0
         self.log = node.get_logger()
         self.config = config.surveillance
-        self.dispatcher = Dispatcher(self.config, self._log)
+        self.dispatcher = Dispatcher(
+            self.config, self._log, defender_speed_mps=config.attack.max_speed)
         self._last_sent = 0.0
         self._publisher = node.create_publisher(String, msgs.ASSIGNMENT_TOPIC, 10)
         node.create_subscription(String, msgs.SIGHTING_TOPIC, self._on_sighting, 10)
+        node.create_subscription(String, msgs.TRACKS_TOPIC, self._on_tracks, 10)
         node.create_subscription(String, msgs.STATUS_TOPIC, self._on_status, 10)
         node.create_subscription(String, msgs.EVENT_TOPIC, self._on_event, 10)
         node.create_timer(1.0 / TICK_HZ, self._tick)
@@ -77,6 +79,9 @@ class BaseStationNode:
 
     def _on_sighting(self, msg) -> None:
         self._publish(self.dispatcher.on_sighting(msgs.decode_sighting(msg.data), self.now()))
+
+    def _on_tracks(self, msg) -> None:
+        self._publish(self.dispatcher.on_tracks(msgs.decode_tracks(msg.data), self.now()))
 
     def _on_status(self, msg) -> None:
         self._publish(self.dispatcher.on_status(msgs.decode_status(msg.data), self.now()))

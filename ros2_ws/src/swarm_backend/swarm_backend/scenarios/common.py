@@ -10,6 +10,14 @@ PKG = Path(__file__).resolve().parents[2]  # ros2_ws/src/swarm_backend (the sour
 REPO = PKG.parents[2]  # /workspace in the container
 SWARM_CONFIG = 'config/swarm.yaml'
 SURVEILLANCE_CONFIG = 'scenarios/surveillance.yaml'
+SCALED_CONFIG = 'scenarios/scaled.yaml'  # a half circle, several hostiles
+# Exit code for "restart Gazebo and run me again": scenarios/baseline_eval.sh does, and the
+# scenario then goes on with the runs that are not saved yet.
+EXIT_RESTART = 75
+
+
+class RestartGazebo(Exception):
+    """Raised by a scenario's runs to end so that Gazebo is restarted (EXIT_RESTART)."""
 
 
 def config_path(given: str | None, default: str) -> Path:
@@ -94,9 +102,10 @@ def setup_options(args) -> dict:
             'guidance': args.guidance}
 
 
-def run_surveillance(node_name: str, config, options, args, body):
+def run_surveillance(node_name: str, config, options, args, body, before=None):
     """Make the surveillance world (Gazebo, or the simulation with --sim), set it up, call
-    body(world), and always stop and land. Returns (exit code, world or None)."""
+    body(world), and always stop and land. `before(world)`, if given, is called before the
+    setup (the defenders still on the ground). Returns (exit code, world or None)."""
     if args.sim:
         from swarm_backend.scenarios.sim_surveillance import SimSurveillance
         try:
@@ -104,7 +113,7 @@ def run_surveillance(node_name: str, config, options, args, body):
         except (RuntimeError, ValueError) as e:
             print(e)
             return 1, None
-        return _fly(world, body), world
+        return _fly(world, body, before), world
 
     from swarm_backend.runner import spinning
     from swarm_backend.scenarios.gazebo_surveillance import ros_world
@@ -114,17 +123,23 @@ def run_surveillance(node_name: str, config, options, args, body):
         print(e)
         return 1, None
     with spinning(node):
-        code = _fly(world, body)
+        code = _fly(world, body, before)
     node.destroy_node()
     rclpy.try_shutdown()
     return code, world
 
 
-def _fly(world, body) -> int:
+def _fly(world, body, before=None) -> int:
     code = 0
+    restart = False
     try:
+        if before is not None:
+            before(world)
         world.setup()
         body(world)
+    except RestartGazebo as e:
+        world.log.info(f'Ending for a Gazebo restart: {e}')
+        code, restart = EXIT_RESTART, True
     except KeyboardInterrupt:
         world.log.info('Ctrl-C')
     except (TimeoutError, RuntimeError) as e:
@@ -132,7 +147,10 @@ def _fly(world, body) -> int:
         code = 1
     finally:
         try:
-            world.stop_and_land()
+            if restart:
+                world.stop_for_restart()
+            else:
+                world.stop_and_land()
         except (TimeoutError, KeyboardInterrupt) as e:
             world.log.error(f'Did not land cleanly: {e or "Ctrl-C"}')
             code = 1

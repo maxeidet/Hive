@@ -8,9 +8,9 @@ from test_attack import SimDrone
 
 from swarm_backend.config import AttackConfig, InterceptConfig, SurveillanceConfig
 from swarm_backend.intercept.attack import DetectionInbox, State, attack_status, state_label
-from swarm_backend.intercept.base_station import Mode, Order
+from swarm_backend.swarm.base_station import Mode, Order
 from swarm_backend.intercept.mpc_attack import MpcAttack, make_attack
-from swarm_backend.intercept.patrol import STALE_DETECTION_S, PatrolAction
+from swarm_backend.swarm.patrol import STALE_DETECTION_S, PatrolAction
 from swarm_backend.scenarios import common
 from swarm_backend.scenarios.surveillance import Options
 
@@ -32,7 +32,7 @@ def mpc_patrol():
     inbox = DetectionInbox()
     attack = AttackConfig()
 
-    def make(guard):
+    def make(guard, attack):
         return make_attack('mpc', drone, inbox, attack, InterceptConfig(), lambda: clock[0],
                            guard=guard, keep_recent_s=STALE_DETECTION_S)
     patrol = PatrolAction(drone, inbox, attack, SurveillanceConfig(), 1, lambda: clock[0],
@@ -52,8 +52,12 @@ def test_make_attack_gives_pursuit_or_mpc():
 
 def test_a_patrol_flies_the_mpc_on_the_detection_that_made_it_engage():
     patrol, drone, inbox, clock = mpc_patrol()
-    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0), may_start=True))
+    patrol.apply(Order(2, Mode.PATROL, sector=(-15.0, 15.0)))
     run(patrol.step, drone, clock, 0.5, inbox, (20.0, 5.0, 0.0))
+    assert patrol.mode is Mode.PATROL  # sighting reported; does not start on its own
+    assert len(patrol.take_sightings()) == 5
+    patrol.apply(Order(2, Mode.ENGAGE, 'T1'))
+    patrol.step()
     assert patrol.mode is Mode.ENGAGE
     assert isinstance(patrol.attack, MpcAttack)
     assert patrol.attack.state is State.ATTACK

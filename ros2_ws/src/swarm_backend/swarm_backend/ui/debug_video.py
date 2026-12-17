@@ -10,6 +10,9 @@ record  (`mount-backend.sh debugrec [IDS]`, during the run, next to `ui --record
     shows the newest debug image stamped at or before START + i / 25, where START (the
     first image's stamp) is in debug_d<ID>.json next to it. Matroska, so a killed recorder
     still leaves a playable file. Ctrl-C stops it.
+    `--topic T --name N` records any other image topic the same way into N.mkv, e.g. the
+    mapping drone's gimbal camera: `debugrec --topic /camera/image --name gimbal` (the
+    camera is bridged by `mount-backend.sh view 0`); cut it with `video.sh debug --name N`.
 
 cut     (`recording/video.sh debug --id ID --start S --duration D`, afterwards)
     Cuts drone ID's recording to start at sim time S: debug_d<ID>_<S>.mp4. Its first frame
@@ -211,8 +214,17 @@ def record(args) -> int:
     # depth 1 on its side, so it never waits for us.
     qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.RELIABLE)
     videos = {}
-    for drone_id in args.ids:
-        video = videos[drone_id] = DroneVideo(drone_id, folder, args.fps)
+    if args.topic:
+        # Any image topic (e.g. the mapping drone's gimbal camera, /camera/image from `view 0`)
+        # into <name>.mkv. Best effort: it also matches a reliable publisher.
+        qos = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
+        topics = {0: args.topic}
+        videos[0] = DroneVideo(0, folder, args.fps, stem=args.name, label=args.topic)
+    else:
+        topics = {i: debug_topic(i) for i in args.ids}
+        for drone_id in args.ids:
+            videos[drone_id] = DroneVideo(drone_id, folder, args.fps)
+    for key, video in videos.items():
 
         def on_image(msg, video=video):
             rgb = image_rgb(msg)
@@ -221,10 +233,14 @@ def record(args) -> int:
                 return
             video.offer(stamp_seconds(msg.header.stamp), msg.width, msg.height, rgb)
 
-        node.create_subscription(Image, debug_topic(drone_id), on_image, qos)
-    print(f'Recording the debug images of drones {", ".join(map(str, args.ids))} '
-          f'({", ".join(debug_topic(i) for i in args.ids)}) into {folder}. '
-          'Waiting for the detectors; Ctrl-C stops it.', flush=True)
+        node.create_subscription(Image, topics[key], on_image, qos)
+    if args.topic:
+        print(f'Recording the images on {args.topic} into {folder}/{args.name}.mkv. '
+              'Waiting for the first image; Ctrl-C stops it.', flush=True)
+    else:
+        print(f'Recording the debug images of drones {", ".join(map(str, args.ids))} '
+              f'({", ".join(topics.values())}) into {folder}. '
+              'Waiting for the detectors; Ctrl-C stops it.', flush=True)
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):  # Ctrl-C (Jazzy: the latter)
@@ -257,22 +273,25 @@ def cut_command(src: Path, out: Path, rec_start: float, start: float, duration: 
 
 def cut(args) -> int:
     folder = args.run
-    src = folder / f'debug_d{args.id}.mkv'
-    meta_path = folder / f'debug_d{args.id}.json'
+    name = getattr(args, 'name', None)
+    if (args.id is None) == (name is None):
+        raise SystemExit('Give --id ID (a detector\'s debug video) or --name NAME (debugrec --topic).')
+    stem = name or f'debug_d{args.id}'
+    src = folder / f'{stem}.mkv'
+    meta_path = folder / f'{stem}.json'
     if not src.exists() or not meta_path.exists():
-        have = sorted(p.name for p in folder.glob('debug_d*.mkv'))
-        raise SystemExit(f'No debug recording of drone {args.id} in {folder} '
+        have = sorted(p.name for p in folder.glob('*.mkv'))
+        raise SystemExit(f'No recording {stem}.mkv in {folder} '
                          f'(there are: {", ".join(have) or "none"}). Record one with '
                          '`mount-backend.sh debugrec` during the run.')
     meta = json.loads(meta_path.read_text())
     end = meta.get('end')
     if end is not None and args.start >= end:
-        raise SystemExit(f'Drone {args.id}\'s debug video ends at sim time {end:.1f} s, '
-                         f'before --start {args.start:g}.')
-    out = args.out or folder / f'debug_d{args.id}_{args.start:g}.mp4'
+        raise SystemExit(f'{stem}.mkv ends at sim time {end:.1f} s, before --start {args.start:g}.')
+    out = args.out or folder / f'{stem}_{args.start:g}.mp4'
     subprocess.run(cut_command(src, out, meta['start'], args.start, args.duration, meta['fps']),
                    check=True)
-    print(f'Wrote {out} (drone {args.id}\'s debug images from sim time {args.start:g} s)')
+    print(f'Wrote {out} ({stem} from sim time {args.start:g} s)')
     return 0
 
 
@@ -285,13 +304,17 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument('--out', default='auto',
                    help='run folder (default auto: the newest data/recordings/<run>/)')
     r.add_argument('--fps', type=float, default=FPS)
+    r.add_argument('--topic', help='record this image topic instead of detectors\' debug images '
+                                   '(e.g. /camera/image), into --name')
+    r.add_argument('--name', default='camera', help='with --topic: <name>.mkv (default camera)')
     c = sub.add_parser('cut', help='afterwards: one drone\'s video from sim time --start')
     c.add_argument('run', type=Path, help='the run folder')
-    c.add_argument('--id', type=int, required=True)
+    c.add_argument('--id', type=int, default=None, help='a detector\'s debug video (debug_d<ID>)')
+    c.add_argument('--name', default=None, help='a recording of debugrec --topic (<name>.mkv)')
     c.add_argument('--start', type=float, required=True, help='sim time of the first frame')
     c.add_argument('--duration', type=float, default=None)
     c.add_argument('--out', type=Path, default=None,
-                   help='mp4 (default: debug_d<ID>_<start>.mp4 in the run folder)')
+                   help='mp4 (default: <debug_d<ID> or name>_<start>.mp4 in the run folder)')
     args = parser.parse_args(argv)
     return record(args) if args.cmd == 'record' else cut(args)
 

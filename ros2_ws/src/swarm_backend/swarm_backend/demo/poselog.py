@@ -32,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument('--out', default='auto', help='run folder (default: the newest)')
     args = p.parse_args(argv)
 
-    from swarm_backend.birds import world_name
+    from swarm_backend.sim.birds import world_name
     from swarm_backend.demo.runinfo import read_run_info
     from swarm_backend.ui.camera_video import PoseFeed
     from swarm_backend.ui.debug_video import run_folder

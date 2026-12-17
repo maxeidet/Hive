@@ -74,7 +74,7 @@ docker rm -f px4-gazebo-vnc >/dev/null 2>&1 || true
 # Random unless you set your own: VNC_PASSWORD=mypass ./start-dev.sh
 export VNC_PASSWORD="${VNC_PASSWORD:-$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 8)}"
 
-PX4_CMD="until docker inspect -f '{{.State.Running}}' px4-gazebo-vnc 2>/dev/null | grep -q true; do sleep 1; done; docker exec -it px4-gazebo-vnc bash -c 'cp /workspace/worlds/*.sdf /opt/px4-gazebo/share/gz/worlds/ 2>/dev/null || true; export ${HEADLESS_ENV}PX4_GZ_WORLD_TIMEOUT=${WORLD_TIMEOUT} PX4_GZ_WORLD=${WORLD} PX4_SIM_MODEL=${MODEL} PX4_GZ_MODEL_POSE=0,0,0,0,0,0; /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0'"
+PX4_CMD="until docker inspect -f '{{.State.Running}}' px4-gazebo-vnc 2>/dev/null | grep -q true; do sleep 1; done; docker exec -it px4-gazebo-vnc bash -c 'cp /workspace/worlds/*.sdf /opt/px4-gazebo/share/gz/worlds/ 2>/dev/null || true; export ${HEADLESS_ENV}PX4_GZ_WORLD_TIMEOUT=${WORLD_TIMEOUT} PX4_GZ_WORLD=${WORLD} PX4_SIM_MODEL=${MODEL} PX4_GZ_MODEL_POSE=0,0,0,0,0,0 PX4_PARAM_UXRCE_DDS_SYNCT=0; /usr/local/bin/ros2-entrypoint.sh px4-gazebo -i 0'"
 
 echo "Opening a new terminal that waits for the container and starts PX4 (model: ${MODEL}, world: ${WORLD})..."
 osascript <<APPLESCRIPT

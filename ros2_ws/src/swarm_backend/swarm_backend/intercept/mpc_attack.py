@@ -22,7 +22,8 @@ import math
 from collections.abc import Callable
 
 from swarm_backend.config import AttackConfig, InterceptConfig, Vector3
-from swarm_backend.intercept.attack import AttackAction, DetectionInbox, State, limit_velocity
+from swarm_backend.intercept.attack import (
+    MIN_DIRECTION_M, AttackAction, DetectionInbox, State, limit_velocity, pursuit_velocity)
 from swarm_backend.intercept.inbox_detector import InboxDetector
 from swarm_backend.intercept.interceptor import Status
 from swarm_backend.intercept.mpc_action import MpcIntercept
@@ -55,6 +56,16 @@ class MpcAttack:
         self.engaged_since: float | None = None
         self.first_detection: float | None = None
         self._lost_since = -math.inf
+        self._target_hint: tuple[Vector3, Vector3, float] | None = None
+
+    def set_target_hint(self, position: Vector3 | None, velocity: Vector3 | None = None,
+                        stamp: float | None = None) -> None:
+        if position is None:
+            self._target_hint = None
+            return
+        vel = (0.0, 0.0, 0.0) if velocity is None else tuple(velocity)
+        t0 = stamp if stamp is not None else (self.clock() or 0.0)
+        self._target_hint = (tuple(position), vel, t0)
 
     @property
     def guard(self) -> Vector3:
@@ -95,6 +106,21 @@ class MpcAttack:
             self.engaged_since = now
         if state is State.LOST and was is not State.LOST:
             self._lost_since = now
+        if self.mpc.status is not Status.TRACKING and self._target_hint is not None and (
+                self.drone.position is not None):
+            pos, vel, t0 = self._target_hint
+            dt = max(0.0, now - t0)
+            pred = tuple(pos[i] + vel[i] * dt for i in range(3))
+            me = self.drone.position
+            rel = tuple(pred[i] - me[i] for i in range(3))
+            v = pursuit_velocity(rel, self.config.max_speed)
+            if v is not None:
+                if math.hypot(rel[0], rel[1]) > MIN_DIRECTION_M:
+                    self.mpc._yaw = math.atan2(rel[1], rel[0])
+                cmd = limit_velocity(v, self.drone.altitude, self.config)
+                self.mpc.commanded = cmd
+                self.drone.set_velocity(*cmd, yaw=self.mpc._yaw)
+            self.mpc._aim_gimbal(me, pred)
 
     @property
     def state(self) -> State:

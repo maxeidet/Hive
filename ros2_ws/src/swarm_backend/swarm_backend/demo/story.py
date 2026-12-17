@@ -27,12 +27,12 @@ LAYOUTS = {'full': 1, 'side': 2, 'grid': 4, 'compare': 1, 'ghost': 1, 'zoom': 1}
 PAIRED = ('compare', 'ghost')   # layouts that show both takes of a baseline/ours pair
 SOURCES = ('map', 'ui', 'yolo', 'chase', 'wide')   # plus yolo:<id> and cam:<angle>
 SCENE_KEYS = {'caption', 'from', 'to', 'layout', 'show', 'speed', 'take', 'insights', 'zoom',
-              'freeze'}
+              'freeze', 'plain'}
 CARD_KEYS = {'card', 'duration'}
 STORY_KEYS = {'title', 'subtitle', 'title_seconds', 'take', 'end_card', 'end_seconds', 'scenes',
-              'evidence'}
+              'evidence', 'plain', 'size', 'fps'}
 OURS = 'yolo-bytetrack-mpc'
-_MOMENT = re.compile(r'^\s*([a-z_]+)\s*(?:([+-])\s*(\d+(?:\.\d*)?|\.\d+))?\s*$')
+_MOMENT = re.compile(r'^\s*([a-z][a-z0-9_]*)\s*(?:([+-])\s*(\d+(?:\.\d*)?|\.\d+))?\s*$')
 
 
 class StoryError(ValueError):
@@ -54,6 +54,7 @@ class Scene:
     insights: list[str] | None = None   # None: off; [] : all of insights.INSIGHTS
     zoom: float = 3.0                   # layout zoom: the crop is 1/zoom of the picture
     freeze: float = 0.0                 # layout zoom: seconds held on the first locked frame
+    plain: bool = False                 # only the pictures: no caption, labels, sim time or fades
 
 
 @dataclass
@@ -67,6 +68,8 @@ class Story:
     scenes: list[Scene]
     path: Path
     evidence: str | None = None
+    size: tuple[int, int] | None = None  # the film's width, height; None: final.FULL
+    fps: int | None = None  # the film's frame rate; None: final.FPS (25)
 
 
 @dataclass
@@ -107,6 +110,28 @@ def source_key(role: str, attacker: int | None) -> str:
     return f'debug_d{arg}' if kind == 'yolo' else f'cam_{arg}'
 
 
+def recorded_file(folder: Path, key: str) -> Path:
+    """The file a source key is made from (the map and the graphs: the poses)."""
+    return folder / ('poses.jsonl' if key == 'map' or key.startswith('plot_') else f'{key}.mkv')
+
+
+def choose(role: str, t: Take, used: tuple[str, ...] = ()) -> str:
+    """`ui|map`: the first alternative this take's run recorded and the scene does not show
+    yet (`used`), else the last (so the build names what is missing)."""
+    options = role.split('|')
+    for a in options:
+        if a not in used and recorded_file(t.folder, source_key(a, t.attacker)).exists():
+            return a
+    return options[-1]
+
+
+def _chosen(s: Scene, t: Take, **changes) -> Scene:
+    show: list[str] = []
+    for r in s.show:
+        show.append(choose(r, t, tuple(show)))
+    return Scene(**{**s.__dict__, **changes, 'show': show})
+
+
 def _check_role(role: str) -> bool:
     if role in SOURCES:
         return True
@@ -117,7 +142,7 @@ def _check_role(role: str) -> bool:
     return (kind == 'yolo' and arg.isdigit()) or (kind == 'cam' and bool(arg))
 
 
-def _scene(i: int, d, path: Path) -> Scene:
+def _scene(i: int, d, path: Path, plain: bool = False) -> Scene:
     where = f'{path.name}, scene {i}'
     if not isinstance(d, dict):
         raise StoryError(f'{where}: a scene is a mapping (caption, from, to, layout, show)')
@@ -144,7 +169,7 @@ def _scene(i: int, d, path: Path) -> Scene:
         raise StoryError(f'{where}: a ghost scene shows [map]')
     if layout == 'zoom' and not str(show[0]).startswith('yolo'):
         raise StoryError(f'{where}: a zoom scene shows [yolo] or [yolo:<id>]')
-    bad = [r for r in show if not _check_role(str(r))]
+    bad = [a for r in show for a in str(r).split('|') if not _check_role(a)]
     if bad:
         raise StoryError(f'{where}: unknown source(s) {", ".join(map(str, bad))}; use '
                          f'{", ".join(SOURCES)}, yolo:<id> or cam:<angle>')
@@ -170,7 +195,8 @@ def _scene(i: int, d, path: Path) -> Scene:
                              f'{", ".join(INSIGHTS)}')
     return Scene(i, d.get('caption'), None, None if d.get('take') is None else str(d['take']),
                  str(d['from']), str(d['to']), layout, [str(r) for r in show], speed,
-                 insights=ins, zoom=float(d.get('zoom', 3.0)), freeze=float(d.get('freeze', 0.0)))
+                 insights=ins, zoom=float(d.get('zoom', 3.0)), freeze=float(d.get('freeze', 0.0)),
+                 plain=bool(d.get('plain', plain)))
 
 
 def load_story(path: Path) -> Story:
@@ -186,10 +212,26 @@ def load_story(path: Path) -> Story:
     scenes = d.get('scenes') or []
     if not scenes:
         raise StoryError(f'{path.name}: no scenes')
+    size = None
+    if d.get('size') is not None:
+        m = re.match(r'^\s*(\d+)\s*x\s*(\d+)\s*$', str(d['size']))
+        if not m or int(m.group(1)) % 2 or int(m.group(2)) % 2:
+            raise StoryError(f'{path.name}: size {d["size"]!r}: use WIDTHxHEIGHT, both even, '
+                             'e.g. 2560x1440')
+        size = (int(m.group(1)), int(m.group(2)))
+    fps = None
+    if d.get('fps') is not None:
+        try:
+            fps = int(d['fps'])
+        except (TypeError, ValueError):
+            fps = 0
+        if not 1 <= fps <= 120:
+            raise StoryError(f'{path.name}: fps {d["fps"]!r}: a whole number, 1..120')
     return Story(d.get('title'), d.get('subtitle'), float(d.get('title_seconds', 3.0)),
                  str(d.get('take', 'best')), d.get('end_card'), float(d.get('end_seconds', 3.0)),
-                 [_scene(i + 1, s, path) for i, s in enumerate(scenes)], path,
-                 None if d.get('evidence') is None else str(d['evidence']))
+                 [_scene(i + 1, s, path, bool(d.get('plain', False))) for i, s in enumerate(scenes)],
+                 path,
+                 None if d.get('evidence') is None else str(d['evidence']), size, fps)
 
 
 def pick_take(name: str, takes: list[Take]) -> Take:
@@ -282,9 +324,9 @@ def resolve(story: Story, takes: list[Take], take: str | None = None
                 problems.append(f'{label}: ends ({end:.1f}) before it starts ({start:.1f})')
                 continue
             shift = base.moments['release'] - ours.moments['release']
-            scene = Scene(**{**s.__dict__, 'caption': caption})
             for t, a, b, side in ((ours, start, end, 'ours'), (base, start + shift, end + shift, 'baseline')):
-                out.append(Resolved(scene, t, a, b, {r: source_key(r, t.attacker) for r in s.show}, side))
+                scene = _chosen(s, t, caption=caption)
+                out.append(Resolved(scene, t, a, b, {r: source_key(r, t.attacker) for r in scene.show}, side))
             continue
         try:
             t = pick_take(take or s.take or story.take, takes)
@@ -302,7 +344,7 @@ def resolve(story: Story, takes: list[Take], take: str | None = None
         if end <= start:
             problems.append(f'{label}: ends ({end:.1f}) before it starts ({start:.1f})')
             continue
-        scene = Scene(**{**s.__dict__, 'caption': caption})
+        scene = _chosen(s, t, caption=caption)
         out.append(Resolved(scene, t, start, end,
-                            {r: source_key(r, t.attacker) for r in s.show}))
+                            {r: source_key(r, t.attacker) for r in scene.show}))
     return out, problems

@@ -87,6 +87,12 @@ class DetectionInbox:
         with self._lock:
             return self._offset
 
+    def clear(self) -> None:
+        """Drop any previous target's position/offset (when returning or switching targets)."""
+        with self._lock:
+            self._position = None
+            self._offset = None
+
 
 def pursuit_velocity(target: Vector3, speed: float) -> Vector3 | None:
     """Pure pursuit: `speed` straight at the target (relative position). None if it has
@@ -196,12 +202,45 @@ class AttackAction:
         self._started: float | None = None
         self._last_step: float | None = None
         self._gimbal = True
+        self._target_hint: tuple[Vector3, Vector3, float] | None = None
         # For attack_status: what the attack knows about the target, not used to steer.
         self.target_world: Vector3 | None = None  # last seen, world NED (drone + target_position)
         self.target_range: float | None = None  # metres, at the last message
         self.closing_speed: float | None = None  # m/s, range shrinking (smoothed)
         self.engaged_since: float | None = None  # clock time this target was first seen
         self._range_stamp: float | None = None  # image time of target_range
+
+    def set_target_hint(self, position: Vector3 | None, velocity: Vector3 | None = None,
+                        stamp: float | None = None) -> None:
+        """Base-station predicted target position/velocity for searching before visual lock."""
+        if position is None:
+            self._target_hint = None
+            return
+        vel = (0.0, 0.0, 0.0) if velocity is None else tuple(velocity)
+        t0 = stamp if stamp is not None else (self.clock() or 0.0)
+        self._target_hint = (tuple(position), vel, t0)
+
+    def _hint_position(self, now: float) -> Vector3 | None:
+        if self._target_hint is None:
+            return None
+        pos, vel, stamp = self._target_hint
+        dt = max(0.0, now - stamp)
+        return tuple(pos[i] + vel[i] * dt for i in range(3))
+
+    def _search_toward_hint(self, now: float) -> None:
+        pred = self._hint_position(now)
+        if pred is None or self.drone.position is None:
+            return
+        rel = tuple(pred[i] - self.drone.position[i] for i in range(3))
+        if math.hypot(*rel) < MIN_DIRECTION_M:
+            return
+        self.gimbal_pitch, self.gimbal_heading = look_angles(rel)
+        velocity = pursuit_velocity(rel, self.config.max_speed)
+        if velocity is not None:
+            if math.hypot(rel[0], rel[1]) > MIN_DIRECTION_M:
+                self._yaw = math.atan2(rel[1], rel[0])
+            self.commanded = limit_velocity(velocity, self.drone.altitude, self.config)
+            self.drone.set_velocity(*self.commanded, yaw=self._yaw)
 
     @property
     def guard(self) -> Vector3:
@@ -265,6 +304,10 @@ class AttackAction:
             self._enter(State.SEARCH, now)
         if self.state in (State.ATTACK, State.COAST) and self.velocity is not None:
             self._send_velocity()  # every tick, so the height limit holds while coasting
+        elif (self.state is State.SEARCH or (
+                self.state is State.LOST and self._last_position is None)) and (
+                self._target_hint is not None):
+            self._search_toward_hint(now)
 
         offset = self.inbox.offset
         if offset is not None and offset is not self._last_offset:
@@ -285,9 +328,12 @@ class AttackAction:
             self.target_world = self.target_range = self.closing_speed = None
             self.engaged_since = self._range_stamp = None
             self._yaw = math.radians(self.config.search_heading_deg)
-            self.drone.set_position(*self.guard, yaw=self._yaw)
-            self.gimbal_pitch = self.config.search_pitch_deg
-            self.gimbal_heading = self.config.search_heading_deg
+            if self._target_hint is None:
+                self.drone.set_position(*self.guard, yaw=self._yaw)
+                self.gimbal_pitch = self.config.search_pitch_deg
+                self.gimbal_heading = self.config.search_heading_deg
+            elif now is not None:
+                self._search_toward_hint(now)
         elif state == State.LOST:
             self._lost_since = now
             self.velocity = None

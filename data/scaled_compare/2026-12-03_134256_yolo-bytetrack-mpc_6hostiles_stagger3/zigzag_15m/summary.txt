@@ -1,0 +1,14 @@
+yolo-bytetrack-mpc on the half circle, zigzag path (±15 m, 60 m): MPC, detector, base station: 54 runs
+aspect speed runs   hit  succ  lock   t_hit [s]  t_lock [s] base@hit min base min miss  outcomes
+------------------------------------------------------------------------------------------------
+     0   4.0   54    96    93    57  22.3+-11.1   14.2+-8.9    170.6    169.1      1.5  hit=52 reached base=2
+rates in %; t_hit, t_lock from first detection (mean +- sd); base@hit, min base, min miss in m (median)
+
+  54 runs; a defender was sent in 54; outcomes: hit 52, reached base 2, lost 0, timeout 0
+  9 waves (each hostile is one run above); base defended (every hostile hit outside the goal radius) in 5/9
+
+  altitude runs hits detected detect 3-D [m] horizontal  height
+  (first detection by any defender: true distance to the hostile, median)
+      30 m   18   17   18/18            84.9       84.3    -9.9
+      40 m   18   18   18/18           100.6      100.6    -0.0
+      50 m   18   17   18/18           111.1      110.7    10.0

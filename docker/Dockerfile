@@ -18,15 +18,29 @@ RUN apt-get update && apt-get install -y \
 
 # ros_gz_bridge = forwards Gazebo sensor topics (e.g. the lidar point cloud) to ROS 2.
 # rviz2 = 3D viewer for ROS 2 data, runs in the VNC desktop (mount-backend.sh lidar).
-# radar_msgs = the mock base-station radar's messages (swarm_backend/intercept/radar.py).
 # python3-opencv = image processing for the camera detector (swarm_backend/detect/).
 # python3-scipy = optimal (Hungarian) matching in ByteTrack (swarm_backend/detect/bytetrack.py).
 RUN apt-get update && apt-get install -y \
     ros-jazzy-ros-gz-bridge \
     ros-jazzy-rviz2 \
-    ros-jazzy-radar-msgs \
     python3-opencv \
     python3-scipy \
+    && rm -rf /var/lib/apt/lists/*
+
+# 3D mapping (hive-vault/mapping/3D mapping plan.md): public ROS packages the DAEP
+# exploration planner needs to build and run. DAEP itself is not part of this repo.
+# octomap* = the 3D voxel map, octomap_server = builds it from the point cloud,
+# irobot_create_msgs = a message DAEP is compiled against, tf_transformations and
+# python3-rtree = used by DAEP's Python nodes, octovis = viewer for saved maps (.bt).
+RUN apt-get update && apt-get install -y \
+    ros-jazzy-octomap \
+    ros-jazzy-octomap-msgs \
+    ros-jazzy-octomap-ros \
+    ros-jazzy-octomap-server \
+    ros-jazzy-octovis \
+    ros-jazzy-irobot-create-msgs \
+    ros-jazzy-tf-transformations \
+    python3-rtree \
     && rm -rf /var/lib/apt/lists/*
 
 # ros_gz_bridge pulls in ROS's own gz-transport/gz-msgs "vendor" packages. Sourcing ROS then

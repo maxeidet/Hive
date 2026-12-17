@@ -1,0 +1,45 @@
+# Mapping guard, only the operator UI as filmed (record.sh --screen): no title, no end card, no
+# captions, labels or fades (plain), so the scenes run on into one film.
+# The drawing of the area and Send at 1x (map_choice to send); faster while the Mapper maps
+# alone (to takeoff: Defend's first defender armed)
+# and while the defenders fly out; the hostile's approach, the intercept and after at 1x.
+# Build: recording/video.sh final --story mapping_guard_ui RUN  (--preview first)
+take: best
+plain: true
+size: 2560x1440            # the UI film's own size (screen.mkv), not scaled down to 1920x1080
+fps: 60                    # the UI film holds 57-105 real frames per sim second in this run
+
+scenes:
+- from: map_choice - 1       # the operator chooses the map, draws the area and presses Send
+  to: send + 1
+  layout: full
+  show: [ui]
+
+- from: send + 1             # the Mapper maps the area
+  to: takeoff
+  layout: full
+  show: [ui]
+  speed: 4
+
+- from: takeoff              # Defend: the defenders fly out to the outline
+  to: takeoff + 20.4
+  layout: full
+  show: [ui]
+  speed: 4
+
+- from: takeoff + 20.4       # waiting on the outline, the hostile placed and setting off
+  to: first_sighting - 4
+  layout: full
+  show: [ui]
+  speed: 5
+
+- from: first_sighting - 4   # the hostile is seen, the intercept and the hit
+  to: hit
+  layout: full
+  show: [ui]
+
+- from: hit                  # the defender flies home to the outline
+  to: hit + 10
+  layout: full
+  show: [ui]
+  speed: 2

@@ -38,7 +38,7 @@ import threading
 import time
 from pathlib import Path
 
-from swarm_backend.ground_truth import rotate
+from swarm_backend.sim.ground_truth import rotate
 from swarm_backend.ui import debug_video
 
 CONFIG = Path('/workspace/recording/recording_config.json')
@@ -123,10 +123,14 @@ class Tracker:
 class Director:
     """Where one angle's camera should be: a smoothed position and a smoothed look-at point."""
 
-    def __init__(self, name: str, spec: dict, defenders: list[str], hostile: str,
+    def __init__(self, name: str, spec: dict, defenders: list[str], hostile: str | list[str],
                  smooth_s: float):
+        """`hostile`: one name, or several (two hostiles at once): `@attacker` is then the
+        defender nearest any of them, and `look_at_model: "@target"` the one nearest the
+        followed drone."""
         self.name, self.spec = name, spec
-        self.defenders, self.hostile = defenders, hostile
+        self.hostiles = [hostile] if isinstance(hostile, str) else list(hostile)
+        self.defenders, self.hostile = defenders, self.hostiles[0]
         self.smooth_s = smooth_s
         self.cam: Vec | None = None
         self.aim: Vec | None = None
@@ -135,18 +139,30 @@ class Director:
         self._yaw: float | None = None  # a watch angle's last direction (from the drone to its target)
         self._orbit_t0: float | None = None  # an orbit angle's first sim time
 
+    def _target_for(self, tracker: Tracker, drone: str) -> str | None:
+        """The hostile nearest `drone` (of those Gazebo has)."""
+        there = [h for h in self.hostiles if h in tracker.pos]
+        if not there or drone not in tracker.pos:
+            return there[0] if there else None
+        return min(there, key=lambda h: dist(tracker.pos[h], tracker.pos[drone]))
+
     def _attacker(self, tracker: Tracker, sim: float) -> str | None:
-        target = tracker.pos.get(self.spec.get('look_at_model') or self.hostile)
+        look = self.spec.get('look_at_model')
+        named = [look] if look and look != '@target' else self.hostiles
+        targets = [tracker.pos[h] for h in named if h in tracker.pos]
         present = [d for d in self.defenders if d in tracker.pos]
         if not present:
             return None
-        if target is None:
+        if not targets:
             return self.attacker or present[0]
-        nearest = min(present, key=lambda d: dist(tracker.pos[d], target))
+
+        def gap(d):
+            return min(dist(tracker.pos[d], t) for t in targets)
+        nearest = min(present, key=gap)
         if self.attacker not in present:
             self.attacker, self._switched_at = nearest, sim
         elif nearest != self.attacker and sim - self._switched_at >= ATTACKER_HOLD_S and \
-                dist(tracker.pos[nearest], target) < ATTACKER_SWITCH * dist(tracker.pos[self.attacker], target):
+                gap(nearest) < ATTACKER_SWITCH * gap(self.attacker):
             self.attacker, self._switched_at = nearest, sim
             self.cam = self.aim = self._yaw = None  # a cut to the new attacker, not a long glide
         return self.attacker
@@ -170,6 +186,8 @@ class Director:
             return None
         base = tracker.pos[follow]
         other = s.get('look_at_model')
+        if other == '@target':
+            other = self._target_for(tracker, follow)
         if other:
             if other not in tracker.pos:
                 return None
@@ -298,7 +316,7 @@ def mover(world: str) -> int:
     from gz.msgs10.pose_v_pb2 import Pose_V
     from gz.transport13 import Node
 
-    from swarm_backend.birds import Gazebo
+    from swarm_backend.sim.birds import Gazebo
 
     node = Node()
     lock, wake = threading.Lock(), threading.Event()
@@ -365,7 +383,7 @@ def record(args) -> int:
     from gz.msgs10.image_pb2 import Image
     from gz.transport13 import Node
 
-    from swarm_backend.birds import Gazebo
+    from swarm_backend.sim.birds import Gazebo
 
     cfg = load_config(args.config)
     live = cfg['live_camera']
@@ -382,7 +400,13 @@ def record(args) -> int:
     gazebo = Gazebo()
     world = gazebo.world
     names = {a: model_name(a) for a in angles}
-    directors = {a: Director(a, cfg['replay_angles'][a], cfg['defenders'], cfg['hostile'],
+    defenders, hostiles = cfg['defenders'], cfg.get('hostiles', cfg['hostile'])
+    if (folder / 'run.json').exists():  # the run's own roles (record.sh writes it first)
+        info = json.loads((folder / 'run.json').read_text())
+        defenders, hostiles = info.get('defenders') or defenders, info.get('hostiles') or hostiles
+        print(f'Roles from run.json: defenders {", ".join(defenders)}; hostiles '
+              f'{", ".join(hostiles)}', flush=True)
+    directors = {a: Director(a, cfg['replay_angles'][a], defenders, hostiles,
                              live['smooth_s']) for a in angles}
     tracker = Tracker(tuple(cfg['graveyard_enu']))
     node = Node()
@@ -510,18 +534,35 @@ def drone_id(model: str) -> int | None:
     return int(tail) if tail.isdigit() else None
 
 
-def label_lines(model: str, drone: dict | None, hostile: str) -> tuple[list[str], str]:
-    """The label's lines and its kind (hostile, engaged, defender, other)."""
+BIRDS_PREFIX = 'bird_'  # demo/runinfo.py BIRDS_PREFIX: Gazebo names of the scenarios' birds
+
+
+def labelled_model(name: str, birds_prefix: str = BIRDS_PREFIX) -> bool:
+    """Whether the overlay labels this model: the drones and the birds."""
+    return name.startswith('x500') or name.startswith(birds_prefix)
+
+
+def label_lines(model: str, drone: dict | None, hostile: str,
+                birds_prefix: str = BIRDS_PREFIX) -> tuple[list[str], str]:
+    """The label's lines and its kind (hostile, engaged, defender, bird, other)."""
+    if model.startswith(birds_prefix):  # before drone_id: bird_1 is not drone 1
+        return ['bird'], 'bird'
     i = drone_id(model)
+    if drone and drone.get('mapper'):  # the lidar drone the operator sends to map (ui.jsonl)
+        return ['Mapper', drone.get('status') or ''], 'defender'
+    if i == 0:  # drone 0 stands in the base all run (its PX4 runs the container)
+        return ['base'], 'other'
     if model == hostile or (drone and drone.get('hostile')):
-        return [f'D{i} hostile'], 'hostile'
+        return [f'Hostile {i}'], 'hostile'
     if drone is None:
-        return [f'D{i}'], 'other'
+        return [f'Drone {i}'], 'other'
     status = drone.get('status') or ''
-    lines = [f'D{i} {"base" if i == 0 else "defender"}', status]
+    lines = [f'Defender {i}', status]
     attack = drone.get('attack') or {}
     if attack.get('range_m') is not None and status in ('intercept', 'target lost'):
-        lines[1] += f'  {attack["range_m"]:.0f} m'
+        # The defender's own estimate (est_error in takes.json), not the true distance that the
+        # graphs (plot:range) show: often tens of metres apart, so say which it is.
+        lines[1] += f'  est. {attack["range_m"]:.0f} m'
     return lines, 'engaged' if status == 'intercept' else 'defender'
 
 
@@ -530,7 +571,7 @@ def ascii_text(text: str) -> str:
 
 
 COLOURS = {'hostile': (60, 60, 255), 'engaged': (0, 165, 255), 'defender': (255, 200, 80),
-           'other': (200, 200, 200)}  # BGR
+           'other': (200, 200, 200), 'bird': (80, 200, 80)}  # BGR
 
 
 def draw_overlay(img, cam: tuple[Vec, Quat], models: dict[str, Vec], drones: dict[int, dict],
@@ -608,6 +649,9 @@ def overlay(args) -> int:
                             '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p', str(out)],
                            stdin=subprocess.PIPE)
     events = ui.event_table() if ui else []
+    birds_prefix = BIRDS_PREFIX
+    if (folder / 'run.json').exists():
+        birds_prefix = json.loads((folder / 'run.json').read_text()).get('birds_prefix', BIRDS_PREFIX)
     frame_bytes = w * h * 3
     i = 0
     while True:
@@ -620,7 +664,7 @@ def overlay(args) -> int:
         if cam is not None:
             models = {}
             for name in rows[min(len(rows) - 1, max(0, _index(sims, sim)))]:
-                if name.startswith('x500'):
+                if labelled_model(name, birds_prefix):
                     p = pose_at(sims, rows, name, sim)
                     if p is not None:
                         models[name] = p[0]

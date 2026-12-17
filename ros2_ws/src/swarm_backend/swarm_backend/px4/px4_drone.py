@@ -47,6 +47,13 @@ ACK_RESULTS = {
 
 RETRY_PERIOD_S = 1.0  # between repeated arm/offboard/land attempts
 STAMP_JUMP_S = 2.0  # odometry comes at 10+ Hz; a bigger step in its time stamp is a jump
+# PX4's time stamps are its own clock, Gazebo's simulation time in SITL, because every PX4
+# we start has UXRCE_DDS_SYNCT=0 (mount-backend.sh, gazebo_surveillance.Px4Process). With
+# it on (PX4's default) PX4 shifts its stamps to the agent's wall clock, and when Gazebo
+# runs slower than real time the two drift apart: PX4's time sync drops every sample with
+# a round trip over 10 ms (most, under load), so its offset freezes, and after enough
+# far-off samples it resets: stamps fall back to PX4's boot time, then jump ~20 s ahead.
+# Commands we send are unaffected either way: PX4 caps their stamps at its own "now".
 GIMBAL_TRIES = 5  # gimbal commands are re-sent until PX4 acks them, at most this often
 GIMBAL_STREAM_HZ = 5.0  # how often aim_gimbal re-sends pitch/yaw
 STREAM_BEFORE_OFFBOARD_S = 1.0  # PX4 rejects offboard without a live setpoint stream
@@ -57,6 +64,12 @@ STREAM_BEFORE_OFFBOARD_S = 1.0  # PX4 rejects offboard without a live setpoint s
 TOUCHDOWN_ALTITUDE_M = 0.4
 TOUCHDOWN_SPEED_MS = 0.2
 TOUCHDOWN_TIME_S = 3.0
+
+
+def acked_to_us(ack) -> bool:
+    """Whether a command ack answers one of our commands. PX4 addresses an ack to the
+    command's sender; its own commands (the navigator's, in a failsafe) are acked to it."""
+    return ack.target_system in (0, messages.SOURCE_SYSTEM)
 
 
 class PX4Drone(Drone):
@@ -72,6 +85,8 @@ class PX4Drone(Drone):
         super().__init__(config.id, home=config.spawn_ned)
         self.config = config
         self.nav_state: int | None = None
+        self.clock = None  # () -> the receiver's time (the hivemind's Gazebo clock), if set
+        self.arrived = None  # self.clock() when the latest odometry arrived
 
         self._node = node
         self._log = node.get_logger().get_child(f'drone{config.id}')
@@ -126,6 +141,7 @@ class PX4Drone(Drone):
         started (same instance, so the same topics) at `home`, world NED on the ground."""
         self.home = home
         self.position = self.velocity = self.attitude = self.stamp = None
+        self.arrived = None  # self.clock() when the latest odometry arrived
         self.connected = self.preflight_ok = self.armed = self.offboard = self.landing = False
         self.target = None
         self.gimbal = None
@@ -207,8 +223,11 @@ class PX4Drone(Drone):
         stamp = msg.timestamp * 1e-6
         if self.stamp is not None and not -0.5 < stamp - self.stamp < STAMP_JUMP_S:
             self._log.warning(f'PX4 clock jumped {stamp - self.stamp:+.1f} s between two '
-                              'odometry messages (time sync?)', throttle_duration_sec=5.0)
+                              'odometry messages (PX4 started with UXRCE_DDS_SYNCT=1? see '
+                              'STAMP_JUMP_S)', throttle_duration_sec=5.0)
         self.stamp = stamp
+        if self.clock is not None:
+            self.arrived = self.clock()
         if self._tracking:
             self._setpoint = ('position', tuple(local), None)
 
@@ -264,12 +283,20 @@ class PX4Drone(Drone):
         if name is None:
             return
         accepted = msg.result == VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED
-        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW and accepted:
-            self._want_gimbal = None
-            if self._gimbal_aim is not None:
-                return  # streamed several times a second; not worth a log line each
-        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_CONFIGURE and accepted:
-            self._gimbal_controlled = True
+        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW:
+            if accepted:
+                self._want_gimbal = None
+                if self._gimbal_aim is not None:
+                    return  # streamed several times a second; not worth a log line each
+            else:
+                # Someone else has the gimbal now: PX4's navigator takes it for a failsafe
+                # (RTL) and hands it to nobody after. Take it back on the next tick.
+                self._gimbal_controlled = False
+        if msg.command == VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_CONFIGURE:
+            if not acked_to_us(msg):
+                return  # PX4's own (the navigator's), not ours
+            if accepted:
+                self._gimbal_controlled = True
         result = ACK_RESULTS.get(msg.result, f'result {msg.result}')
         if msg.result == VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED:
             self._log.info(f'PX4 {result} the {name} command')
