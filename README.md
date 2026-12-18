@@ -96,7 +96,7 @@ Hive runs on ROS 2, Gazebo and PX4. The [training code](training/train_yolo.py) 
 
 ## Credits
 
-We thank **Emil Wiman** and **Tommy Persson** at [Linköping University](https://liu.se/en) for sharing their [DAEP implementation](ros2_ws/src/daep/) with us and giving us permission to adapt it for Hive. Their work made it possible for our PX4 scout drone to explore and map an area in 3D.
+We thank **Emil Wiman** and **Tommy Persson** at Linköping University for sharing their [DAEP implementation](ros2_ws/src/daep/) with us and giving us permission to adapt it for Hive. Their work made it possible for our PX4 scout drone to explore and map an area in 3D.
 
 For the original [DAEPlanner](https://github.com/LudvigWiden/daeplanner) by Ludvig Widén and Emil Wiman, see the ICRA 2024 paper:
 
