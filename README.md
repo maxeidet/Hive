@@ -9,6 +9,8 @@ Hive is a simulated drone swarm that defends a field camp against hostile drones
 - [How to run](#how-to-run)
   - [3D mapping](#3d-mapping)
 - [More documentation](#more-documentation)
+- [Third-party software](#third-party-software)
+- [Credits](#credits)
 
 ## Demo
 
@@ -86,3 +88,16 @@ cd Hive
 - `ros2_ws/src/swarm_backend/README.md`: the backend's modules
 - `ros2_ws/src/swarm_backend/scenarios/README.md`: scenarios and result files
 - `training/README.md`: training the YOLO detector
+
+## Third-party software
+
+Hive runs on ROS 2, Gazebo and PX4. The [training code](training/train_yolo.py) uses [Ultralytics YOLO](https://www.ultralytics.com/license). The [detector](ros2_ws/src/swarm_backend/swarm_backend/detect/yolo_onnx.py) runs exported models with ONNX Runtime. Hive uses ByteTrack for tracking.
+
+
+## Credits
+
+We thank **Emil Wiman** and **Tommy Persson** at [Linköping University](https://liu.se/en) for sharing their [DAEP implementation](ros2_ws/src/daep/) with us and giving us permission to adapt it for Hive. Their work made it possible for our PX4 scout drone to explore and map an area in 3D.
+
+For the original [DAEPlanner](https://github.com/LudvigWiden/daeplanner) by Ludvig Widén and Emil Wiman, see the ICRA 2024 paper:
+
+> Emil Wiman, Ludvig Widén, Mattias Tiger, and Fredrik Heintz. “[Autonomous 3D Exploration in Large-Scale Environments with Dynamic Obstacles](https://doi.org/10.1109/ICRA57147.2024.10610996).” *2024 IEEE International Conference on Robotics and Automation (ICRA)*, pp. 2389–2395.
